@@ -178,6 +178,7 @@ Start-Process .\dist\IPLeakWidget.exe
 | *(sin argumentos)* | Inicia el widget en el escritorio (solicita elevación automática para armar el Firewall Kill Switch). |
 | `--self-test` | Ejecuta la batería completa de pruebas (túnel local, IPv4, IPv6, STUN UDP, 21 sondas DNS y huella RAM) e imprime el resultado por `stdout`. |
 | `--install-desktop` | Crea el acceso directo en el Escritorio y registra el inicio automático con Windows (`HKCU\...\Run` + Tarea Programada `IPLeakDesktopGuard` si está elevado). |
+| `--restore-network` | Recuperación de emergencia: elimina todas las reglas del Firewall de IPLeak Guard y restaura `DefaultOutboundAction` a su estado original. |
 | `--no-elevate` | Inicia en modo solo monitoreo visual sin solicitar permisos de Administrador. |
 
 ---
@@ -186,7 +187,7 @@ Start-Process .\dist\IPLeakWidget.exe
 
 - **Protocolo STUN**: Implementación directa de `RFC 5389` sobre `UdpClient` IPv4 (20 bytes `Binding Request`, Magic Cookie `0x2112A442`, decodificación `XOR-MAPPED-ADDRESS 0x0020` y `MAPPED-ADDRESS 0x0001`).
 - **Seguridad TLS**: Negociación forzada a `TLS 1.2` (`0x0C00`) y `TLS 1.3` (`0x3000`) con `RequestCacheLevel.NoCacheNoStore` para impedir falsos positivos por respuestas cacheadas.
-- **Aislamiento de Firewall**: Reglas dinámicas `HNetCfg.FWRule` (`Direction = NET_FW_RULE_DIR_OUT`, `Action = NET_FW_ACTION_BLOCK`, `Profiles = NET_FW_PROFILE2_ALL`) agrupadas y limpiadas atómicamente al salir.
+- **Aislamiento de Firewall (*Fail-Closed*)**: En bloqueo global establece `DefaultOutboundAction = BLOCK` en los perfiles Domain/Private/Public (con respaldo en `%ProgramData%\IPLeakDesktopGuard\lockdown.state` para recuperación automática ante cortes de energía), añade reglas `ALLOW` únicamente para binarios VPN en `Program Files` y reglas `BLOCK` explícitas sobre procesos activos.
 - **Documentación de ingeniería detallada**: Consulta [**`docs/ARCHITECTURE.md`**](./docs/ARCHITECTURE.md) para ver la estructura de bits de los paquetes STUN, las ecuaciones de síntesis PCM de la sirena y el modelo de precedencia de Windows Filtering Platform.
 
 ---

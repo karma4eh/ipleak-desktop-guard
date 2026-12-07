@@ -63,13 +63,14 @@ Esto permite inventariar el 100% de las rutas ejecutables activas en el sistema 
 
 ### 3.2 Modelo de Precedencia en Windows Defender Firewall (`HNetCfg.FwPolicy2`)
 En Windows Filtering Platform / Windows Firewall, las reglas explícitas de acción `NET_FW_ACTION_BLOCK (0)` tienen **precedencia estricta** sobre las reglas `ALLOW`.
-- **Modo 1 — Kill Switch Global (`FullVpnKillSwitch`)**:
-  - Inyecta reglas salientes (`NET_FW_RULE_DIR_OUT = 2`, protocolo `ANY = 256`, todos los perfiles `0x7FFFFFFF`) bajo el grupo `IPLeakGuard_KillSwitch` para todos los navegadores instalados, binarios de red (`curl.exe`, `powershell.exe`, etc.) y todos los procesos activos en ejecución, sincronizando procesos nuevos cada `1.0 s`.
-  - **Lista Blanca Estricta (*Split-Recovery Whitelist*)**: Excluye únicamente a los demonios del túnel VPN (`ProtonVPN.Client.exe`, `ProtonVPNService.exe`, `ProtonVPN.WireGuardService.exe`, `openvpn.exe`, `wireguard.exe`), servicios base del kernel de red de Windows (`svchost.exe`, `lsass.exe`, etc.) y a `IPLeakWidget.exe`. De esta forma, **Proton VPN nunca queda en interbloqueo (*deadlock*)** y puede negociar la reconexión hacia un servidor de EE.UU. mientras las aplicaciones de usuario permanecen selladas a 0 bytes.
+- **Modo 1 — Kill Switch Global (*Fail-Closed* Real, `FullVpnKillSwitch`)**:
+  - Respalda la política saliente previa en `%ProgramData%\IPLeakDesktopGuard\lockdown.state` (permitiendo recuperación automática al reiniciar o con `--restore-network`) y cambia `DefaultOutboundAction = BLOCK` en los perfiles Domain, Private y Public (`1, 2, 4`). Así, cualquier proceso nuevo o servicio `svchost` queda bloqueado por defecto.
+  - Inyecta reglas salientes explícitas `BLOCK` (`IPLeakGuard_Block_*`) sobre todos los procesos activos y navegadores para anular cualquier regla `ALLOW` previa de terceros, sincronizando procesos recién abiertos de forma asíncrona cada `1.0 s`.
+  - **Lista Blanca Estricta (*Split-Recovery Whitelist*)**: Solo permite ejecutables ubicados dentro de rutas administrativas de `Program Files` para clientes VPN (`Proton\VPN`, `WireGuard`, `OpenVPN`, `Mullvad VPN`) y `IPLeakWidget.exe`. Ningún binario en rutas escribibles por el usuario puede eludir el bloqueo.
 - **Modo 2 — Navegación con IP Propia + Bloqueo Exclusivo de Antigravity (`LocalIpBlockAntigravity`)**:
-  - Libera todas las reglas globales (`IPLeakGuard_Block_*`) para permitir navegación directa sin VPN y sin alarma.
-  - Mantiene reglas de bloqueo saliente en Firewall (`IPLeakGuard_AgyOnly_*`) exclusivamente sobre todos los ejecutables de **Antigravity IDE** (`Antigravity.exe`, `resources\bin\language_server.exe`, `elevate.exe`).
-  - Ejecuta además un interceptor de procesos cada `500 ms` que impide que `Antigravity.exe` permanezca abierto o sea iniciado accidentalmente mientras la IP activa no esté verificada en EE.UU.
+  - Libera todas las reglas globales (`IPLeakGuard_Block_*`, `IPLeakGuard_Allow_*`) y restaura `DefaultOutboundAction` para permitir navegación directa sin VPN y sin alarma.
+  - Mantiene reglas de bloqueo saliente en Firewall (`IPLeakGuard_AgyOnly_*`) exclusivamente sobre todos los ejecutables cacheados de **Antigravity IDE** (`Antigravity.exe`, `resources\bin\language_server.exe`, `elevate.exe`).
+  - Ejecuta además un interceptor de procesos cada `500 ms` que impide que `Antigravity.exe` permanezca abierto o sea iniciado accidentalmente mientras la IP activa no esté verificada en EE.UU. (con cierre ordenado previo al `Kill()` al cambiar de modo).
 
 ---
 

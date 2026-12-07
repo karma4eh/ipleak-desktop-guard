@@ -31,6 +31,28 @@ namespace IPLeakWidget
 
             string arg0 = (args != null && args.Length > 0) ? args[0] : "";
 
+            if (arg0 == "--restore-network")
+            {
+                if (!KillSwitchManager.IsAdministrator())
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = "--restore-network",
+                            Verb = "runas",
+                            UseShellExecute = true
+                        });
+                    }
+                    catch { }
+                    return;
+                }
+                bool ok = KillSwitchManager.RestoreNetworkNow();
+                Console.WriteLine("RESTORE_NETWORK=" + ok);
+                return;
+            }
+
             if (arg0 == "--install-desktop")
             {
                 WidgetForm.EnsureStartupEnabled();

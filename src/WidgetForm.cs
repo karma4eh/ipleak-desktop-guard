@@ -69,6 +69,7 @@ namespace IPLeakWidget
         private ScanReport _report = new ScanReport();
         private bool _isScanning = false;
         private bool _isHeartbeatRunning = false;
+        private int _isSyncingFirewall = 0;
         private bool _allowExit = false;
         private bool _isEmergencyAlertActive = false;
         private bool _manualPanicLock = false;
@@ -196,6 +197,12 @@ namespace IPLeakWidget
         protected override void OnShown(EventArgs e)
         {
             base.OnShown(e);
+
+            // Recover cleanly if a previous session crashed while Firewall DefaultOutboundAction was BLOCK
+            if (KillSwitchManager.HasPendingCrashState)
+            {
+                KillSwitchManager.RestoreNetworkNow();
+            }
 
             string tun;
             bool tunnelUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
@@ -441,9 +448,9 @@ namespace IPLeakWidget
             _isEmergencyAlertActive = false;
             EmergencySiren.StopSiren();
 
-            // 1. Lock Antigravity in Windows Firewall FIRST (0-byte leak guarantee), then close Antigravity, then lift global lock!
+            // 1. Lock Antigravity in Windows Firewall FIRST (0-byte leak guarantee), then gracefully close Antigravity, then lift global lock!
             KillSwitchManager.EngageAntigravityOnlyLock();
-            KillSwitchManager.TerminateAntigravityProcesses();
+            KillSwitchManager.TerminateAntigravityProcesses(true, 2500);
             KillSwitchManager.ReleaseLockdown();
 
             if (_alertForm != null && _alertForm.Visible)
@@ -517,7 +524,14 @@ namespace IPLeakWidget
 
             if (KillSwitchManager.IsLocked)
             {
-                KillSwitchManager.SyncNewlyLaunchedProcesses();
+                if (Interlocked.CompareExchange(ref _isSyncingFirewall, 1, 0) == 0)
+                {
+                    System.Threading.Tasks.Task.Run(() =>
+                    {
+                        try { KillSwitchManager.SyncNewlyLaunchedProcesses(); }
+                        finally { Interlocked.Exchange(ref _isSyncingFirewall, 0); }
+                    });
+                }
             }
 
             if (!_config.KillSwitchEnabled) return;
@@ -660,11 +674,12 @@ namespace IPLeakWidget
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                 return;
 
-            bool wasAlreadyLocked = KillSwitchManager.IsLocked;
+            bool wasAlreadyActive = _isEmergencyAlertActive;
+            bool lockEnforced = false;
 
             if (_config.KillSwitchEnabled)
             {
-                KillSwitchManager.EngageLockdown(reason);
+                lockEnforced = KillSwitchManager.EngageLockdown(reason);
             }
 
             // Also close Antigravity immediately if IP is outside USA or VPN tunnel dropped!
@@ -672,7 +687,11 @@ namespace IPLeakWidget
 
             _isEmergencyAlertActive = true;
             _report.Level = LeakLevel.Leak;
-            _report.StatusTitle = KillSwitchManager.IsLocked ? "🔒 INTERNET BLOQUEADO (KILL-SW)" : "¡ALERTA DE CAMBIO DE IP!";
+            _report.StatusTitle = lockEnforced
+                ? "🔒 INTERNET BLOQUEADO (KILL-SW)"
+                : (_config.KillSwitchEnabled && !KillSwitchManager.IsAdministrator()
+                    ? "⚠ SIN ADMIN: KILL-SW NO BLOQUEA"
+                    : "¡ALERTA DE CAMBIO DE IP!");
             _report.StatusSubtitle = reason;
 
             ApplyWindows11RoundedCorners(ColRed);
@@ -682,7 +701,7 @@ namespace IPLeakWidget
             this.BringToFront();
             this.Invalidate();
 
-            if (!wasAlreadyLocked)
+            if (!wasAlreadyActive)
             {
                 if (_config.AlertSoundEnabled)
                 {
@@ -691,19 +710,24 @@ namespace IPLeakWidget
 
                 try
                 {
+                    string balloonTitle = lockEnforced
+                        ? "🚨 KILL SWITCH ACTIVADO — PROCESOS BLOQUEADOS"
+                        : "⚠ ALERTA IP (Sin permiso Admin para bloquear Firewall)";
                     _trayIcon.ShowBalloonTip(
                         8000,
-                        "🚨 KILL SWITCH ACTIVADO — PROCESOS BLOQUEADOS",
+                        balloonTitle,
                         reason + "\nIP: " + ip + " (" + country + ")",
                         ToolTipIcon.Error);
                 }
                 catch { }
             }
 
-            string recStatus = "Bloqueando tráfico · Reconecta Proton VPN (USA) o pulsa 'Usar mi IP sin VPN'";
+            string recStatus = lockEnforced
+                ? "Bloqueando salida global · Reconecta Proton VPN (USA) o pulsa 'Usar mi IP sin VPN'"
+                : "⚠ Sin permiso de Administrador: haz clic en 'Activar Admin' arriba para bloquear el Firewall";
             if (_config.AlertPopupEnabled && _alertForm != null && !_alertForm.IsDisposed)
             {
-                if (!wasAlreadyLocked || !_alertForm.Visible)
+                if (!wasAlreadyActive || !_alertForm.Visible)
                     _alertForm.ShowAlert(reason, ip, country, provider, recStatus, false);
                 else
                     _alertForm.UpdateLiveStatus(ip, country, provider, recStatus);

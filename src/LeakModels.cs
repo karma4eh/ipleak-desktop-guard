@@ -130,18 +130,27 @@ namespace IPLeakWidget
         {
             get
             {
-                string dir = AppDomain.CurrentDomain.BaseDirectory;
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string dir = !string.IsNullOrEmpty(localApp)
+                    ? Path.Combine(localApp, "IPLeakDesktopGuard")
+                    : AppDomain.CurrentDomain.BaseDirectory;
                 return Path.Combine(dir, "widget_config.json");
             }
+        }
+
+        private static string LegacyConfigPath
+        {
+            get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "widget_config.json"); }
         }
 
         public static WidgetConfig Load()
         {
             try
             {
-                if (File.Exists(ConfigPath))
+                string path = File.Exists(ConfigPath) ? ConfigPath : (File.Exists(LegacyConfigPath) ? LegacyConfigPath : "");
+                if (!string.IsNullOrEmpty(path))
                 {
-                    string json = File.ReadAllText(ConfigPath);
+                    string json = File.ReadAllText(path);
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     WidgetConfig cfg = ser.Deserialize<WidgetConfig>(json);
                     if (cfg != null)
@@ -160,6 +169,9 @@ namespace IPLeakWidget
         {
             try
             {
+                string dir = Path.GetDirectoryName(ConfigPath);
+                if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
+                    Directory.CreateDirectory(dir);
                 JavaScriptSerializer ser = new JavaScriptSerializer();
                 string json = ser.Serialize(this);
                 File.WriteAllText(ConfigPath, json);

@@ -75,6 +75,7 @@ $sources = Get-ChildItem "$root\src\*.cs" | ForEach-Object { $_.FullName }
 & $csc /nologo /target:winexe /optimize+ /out:$outExe /win32icon:$icoPath `
     /r:System.dll `
     /r:System.Core.dll `
+    /r:System.Net.Http.dll `
     /r:System.Drawing.dll `
     /r:System.Windows.Forms.dll `
     /r:System.Web.Extensions.dll `

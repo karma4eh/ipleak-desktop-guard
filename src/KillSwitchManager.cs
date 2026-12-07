@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
@@ -10,10 +11,18 @@ using System.Text;
 namespace IPLeakWidget
 {
     /// <summary>
-    /// Dual-Mode Firewall & Process Guard:
-    /// 1) Global Emergency Kill Switch: Blocks outbound traffic for ALL non-VPN processes when VPN drops or IP leaves USA.
-    /// 2) Antigravity-Only Guard ("Modo Mi IP Local"): Allows all normal internet/apps on the user's real IP,
-    ///    while strictly blocking Antigravity IDE in Windows Firewall (0-byte guarantee) AND preventing Antigravity from opening.
+    /// Windows Defender Firewall controller (HNetCfg.FwPolicy2 COM API).
+    ///
+    /// Global lockdown model (v1.1, real fail-closed):
+    ///   1. ALLOW rules for the VPN client binaries (installed under Program Files only) and this widget.
+    ///   2. DefaultOutboundAction = BLOCK on Domain/Private/Public profiles, so ANY process
+    ///      (including ones launched later and svchost-hosted services) is blocked unless allowed.
+    ///   3. Explicit BLOCK rules for every running user process, because explicit block rules
+    ///      override pre-existing third-party ALLOW rules.
+    ///   The previous default outbound actions are persisted to %ProgramData% so the network can be
+    ///   restored after a crash (startup recovery or "IPLeakWidget.exe --restore-network").
+    ///
+    /// Antigravity-only model ("Mi IP Local"): explicit BLOCK rules for Antigravity IDE binaries only.
     /// </summary>
     public static class KillSwitchManager
     {
@@ -27,51 +36,49 @@ namespace IPLeakWidget
         private static extern bool CloseHandle(IntPtr hObject);
 
         private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
-        private const string GlobalRulePrefix = "IPLeakGuard_Block_";
-        private const string GlobalRuleGroup = "IPLeakGuard_KillSwitch";
 
-        private const string AgyRulePrefix = "IPLeakGuard_AgyOnly_";
-        private const string AgyRuleGroup = "IPLeakGuard_AntigravityGuard";
+        private const string BlockPrefix = "IPLeakGuard_Block_";
+        private const string AllowPrefix = "IPLeakGuard_Allow_";
+        private const string GlobalGroup = "IPLeakGuard_KillSwitch";
+        private const string AgyPrefix = "IPLeakGuard_AgyOnly_";
+        private const string AgyGroup = "IPLeakGuard_AntigravityGuard";
 
         private const int NET_FW_RULE_DIR_OUT = 2;
         private const int NET_FW_ACTION_BLOCK = 0;
+        private const int NET_FW_ACTION_ALLOW = 1;
         private const int NET_FW_IP_PROTOCOL_ANY = 256;
         private const int NET_FW_PROFILE2_ALL = 0x7FFFFFFF;
+        private static readonly int[] Profiles = new int[] { 1, 2, 4 }; // Domain, Private, Public
 
         private static readonly object LockObj = new object();
         private static bool _isLocked = false;
-        private static bool _isAntigravityOnlyLocked = false;
+        private static bool _isAgyLocked = false;
         private static string _lockReason = "";
         private static DateTime _lockedSince = DateTime.MinValue;
         private static readonly HashSet<string> _blockedExePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        private static readonly HashSet<string> _allowedExePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly HashSet<string> _agyBlockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> _sampleBlockedNames = new List<string>();
+        private static HashSet<string> _agyExeCache = null;
         private static string _lastError = "";
+        private static bool? _isAdminCache = null;
 
-        public static bool IsLocked
+        private static string StateDir
         {
-            get { return _isLocked; }
+            get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "IPLeakDesktopGuard"); }
         }
 
-        public static bool IsAntigravityLocked
+        private static string StateFile
         {
-            get { return _isAntigravityOnlyLocked || _isLocked; }
+            get { return Path.Combine(StateDir, "lockdown.state"); }
         }
 
-        public static bool IsAntigravityFirewallRuleActive
-        {
-            get { return _isAntigravityOnlyLocked; }
-        }
-
-        public static string LockReason
-        {
-            get { return _lockReason; }
-        }
-
-        public static DateTime LockedSince
-        {
-            get { return _lockedSince; }
-        }
+        public static bool IsLocked { get { return _isLocked; } }
+        public static bool IsAntigravityFirewallRuleActive { get { return _isAgyLocked; } }
+        public static string LockReason { get { return _lockReason; } }
+        public static DateTime LockedSince { get { return _lockedSince; } }
+        public static string LastError { get { return _lastError; } }
+        public static bool HasPendingCrashState { get { return File.Exists(StateFile); } }
 
         public static int BlockedAppsCount
         {
@@ -83,18 +90,13 @@ namespace IPLeakWidget
             get { lock (LockObj) { return _agyBlockedPaths.Count; } }
         }
 
-        public static string LastError
-        {
-            get { return _lastError; }
-        }
-
         public static string BlockedAppsPreview
         {
             get
             {
                 lock (LockObj)
                 {
-                    if (_sampleBlockedNames.Count == 0) return "Todos los navegadores y procesos activos";
+                    if (_sampleBlockedNames.Count == 0) return "Salida bloqueada por defecto para todo el sistema";
                     return string.Join(", ", _sampleBlockedNames.ToArray());
                 }
             }
@@ -102,343 +104,103 @@ namespace IPLeakWidget
 
         public static bool IsAdministrator()
         {
+            if (_isAdminCache.HasValue) return _isAdminCache.Value;
             try
             {
                 using (WindowsIdentity identity = WindowsIdentity.GetCurrent())
                 {
-                    WindowsPrincipal principal = new WindowsPrincipal(identity);
-                    return principal.IsInRole(WindowsBuiltInRole.Administrator);
+                    _isAdminCache = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
                 }
             }
             catch
             {
-                return false;
+                _isAdminCache = false;
             }
+            return _isAdminCache.Value;
         }
+
+        // ------------------------------------------------------------------
+        // Global fail-closed lockdown
+        // ------------------------------------------------------------------
 
         /// <summary>
-        /// Checks if Antigravity IDE (Antigravity.exe or its language_server.exe) is currently running.
+        /// Engages the global lockdown. Returns true ONLY if the firewall is really enforcing it.
+        /// IsLocked is never set to true without admin rights (no false sense of security).
         /// </summary>
-        public static bool IsAntigravityCurrentlyRunning()
-        {
-            try
-            {
-                Process[] p1 = Process.GetProcessesByName("Antigravity");
-                if (p1 != null && p1.Length > 0)
-                {
-                    foreach (Process p in p1) { try { p.Dispose(); } catch { } }
-                    return true;
-                }
-
-                Process[] p2 = Process.GetProcessesByName("language_server");
-                if (p2 != null && p2.Length > 0)
-                {
-                    foreach (Process p in p2)
-                    {
-                        try
-                        {
-                            string path = GetProcessImagePathFast(p.Id);
-                            if (!string.IsNullOrEmpty(path) && path.ToLowerInvariant().Contains("antigravity"))
-                            {
-                                p.Dispose();
-                                return true;
-                            }
-                        }
-                        catch { }
-                        finally { try { p.Dispose(); } catch { } }
-                    }
-                }
-            }
-            catch { }
-            return false;
-        }
-
-        /// <summary>
-        /// Immediately closes any running Antigravity IDE processes (Antigravity.exe & Antigravity language_server.exe)
-        /// so zero packets can leak on a non-USA IP, and returns true if at least one process was intercepted/closed.
-        /// </summary>
-        public static bool TerminateAntigravityProcesses()
-        {
-            bool killedAny = false;
-            try
-            {
-                Process[] procs = Process.GetProcesses();
-                foreach (Process p in procs)
-                {
-                    try
-                    {
-                        if (p.Id <= 4) continue;
-                        string name = p.ProcessName;
-                        bool matchName = string.Equals(name, "Antigravity", StringComparison.OrdinalIgnoreCase) ||
-                                         string.Equals(name, "language_server", StringComparison.OrdinalIgnoreCase);
-                        if (!matchName) continue;
-
-                        string exePath = GetProcessImagePathFast(p.Id);
-                        if (string.Equals(name, "Antigravity", StringComparison.OrdinalIgnoreCase) ||
-                            (!string.IsNullOrEmpty(exePath) && exePath.ToLowerInvariant().Contains("antigravity")))
-                        {
-                            p.Kill();
-                            killedAny = true;
-                        }
-                    }
-                    catch { }
-                    finally
-                    {
-                        try { p.Dispose(); } catch { }
-                    }
-                }
-            }
-            catch { }
-            return killedAny;
-        }
-
-        /// <summary>
-        /// Collects all Antigravity IDE executables installed on the machine.
-        /// </summary>
-        public static HashSet<string> GetAntigravityExecutables()
-        {
-            HashSet<string> exes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            try
-            {
-                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-
-                string[] roots = new string[]
-                {
-                    Path.Combine(localApp, @"Programs\Antigravity"),
-                    Path.Combine(progFiles, "Antigravity"),
-                    Path.Combine(localApp, "Antigravity")
-                };
-
-                foreach (string root in roots)
-                {
-                    if (!string.IsNullOrEmpty(root) && Directory.Exists(root))
-                    {
-                        string[] found = Directory.GetFiles(root, "*.exe", SearchOption.AllDirectories);
-                        foreach (string f in found)
-                        {
-                            string fn = Path.GetFileName(f).ToLowerInvariant();
-                            if (!fn.StartsWith("uninstall"))
-                            {
-                                exes.Add(f);
-                            }
-                        }
-                    }
-                }
-
-                // Also inspect any running Antigravity process path just in case it's installed in a custom drive/folder
-                Process[] running = Process.GetProcessesByName("Antigravity");
-                foreach (Process p in running)
-                {
-                    try
-                    {
-                        string path = GetProcessImagePathFast(p.Id);
-                        if (!string.IsNullOrEmpty(path) && File.Exists(path))
-                        {
-                            exes.Add(path);
-                            string dir = Path.GetDirectoryName(path);
-                            if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
-                            {
-                                foreach (string f in Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories))
-                                {
-                                    if (!Path.GetFileName(f).ToLowerInvariant().StartsWith("uninstall"))
-                                        exes.Add(f);
-                                }
-                            }
-                        }
-                    }
-                    catch { }
-                    finally { try { p.Dispose(); } catch { } }
-                }
-            }
-            catch { }
-            return exes;
-        }
-
-        /// <summary>
-        /// Locks ONLY Antigravity IDE in Windows Firewall (0-byte outbound guarantee) while leaving Chrome,
-        /// games, and all other apps 100% free to use the user's real local IP.
-        /// </summary>
-        public static bool EngageAntigravityOnlyLock()
-        {
-            lock (LockObj)
-            {
-                _isAntigravityOnlyLocked = true;
-
-                if (!IsAdministrator())
-                {
-                    _lastError = "Sin Admin: Antigravity se bloqueará por cierre instantáneo de proceso (eleva para bloqueo Firewall).";
-                    return false;
-                }
-
-                try
-                {
-                    Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
-                    Type ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
-                    if (policyType == null || ruleType == null) return false;
-
-                    dynamic fwPolicy = Activator.CreateInstance(policyType);
-                    dynamic rules = fwPolicy.Rules;
-
-                    HashSet<string> agyExes = GetAntigravityExecutables();
-                    foreach (string exePath in agyExes)
-                    {
-                        if (_agyBlockedPaths.Contains(exePath))
-                            continue;
-
-                        string ruleName = AgyRulePrefix + ShortHash(exePath);
-                        dynamic rule = Activator.CreateInstance(ruleType);
-                        rule.Name = ruleName;
-                        rule.Description = "IPLeak Guard: Bloquea Antigravity IDE mientras navegas con tu IP local fuera de USA";
-                        rule.ApplicationName = exePath;
-                        rule.Grouping = AgyRuleGroup;
-                        rule.Protocol = NET_FW_IP_PROTOCOL_ANY;
-                        rule.Direction = NET_FW_RULE_DIR_OUT;
-                        rule.Action = NET_FW_ACTION_BLOCK;
-                        rule.Profiles = NET_FW_PROFILE2_ALL;
-                        rule.Enabled = true;
-
-                        rules.Add(rule);
-                        _agyBlockedPaths.Add(exePath);
-                    }
-
-                    _lastError = "";
-                    return true;
-                }
-                catch (Exception ex)
-                {
-                    _lastError = ex.Message;
-                    return false;
-                }
-            }
-        }
-
-        /// <summary>
-        /// Removes the Antigravity-only Firewall block rules once USA VPN protection is restored.
-        /// </summary>
-        public static bool ReleaseAntigravityOnlyLock()
-        {
-            lock (LockObj)
-            {
-                _isAntigravityOnlyLocked = false;
-                _agyBlockedPaths.Clear();
-
-                if (!IsAdministrator()) return false;
-
-                try
-                {
-                    Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
-                    if (policyType == null) return false;
-
-                    dynamic fwPolicy = Activator.CreateInstance(policyType);
-                    dynamic rules = fwPolicy.Rules;
-
-                    List<string> toRemove = new List<string>();
-                    foreach (dynamic rule in rules)
-                    {
-                        try
-                        {
-                            string name = rule.Name as string;
-                            if (!string.IsNullOrEmpty(name) && name.StartsWith(AgyRulePrefix, StringComparison.OrdinalIgnoreCase))
-                            {
-                                toRemove.Add(name);
-                            }
-                        }
-                        catch { }
-                    }
-
-                    foreach (string name in toRemove)
-                    {
-                        try { rules.Remove(name); } catch { }
-                    }
-
-                    return true;
-                }
-                catch
-                {
-                    return false;
-                }
-            }
-        }
-
         public static bool EngageLockdown(string reason)
         {
             lock (LockObj)
             {
-                if (!string.IsNullOrEmpty(reason))
-                    _lockReason = reason;
-
-                if (!_isLocked)
-                {
-                    _lockedSince = DateTime.Now;
-                    _isLocked = true;
-                }
+                if (!string.IsNullOrEmpty(reason)) _lockReason = reason;
 
                 if (!IsAdministrator())
                 {
-                    _lastError = "Se requieren permisos de Administrador para bloquear el Firewall.";
+                    _lastError = "Sin permisos de Administrador: el Firewall NO está bloqueando el tráfico.";
                     return false;
                 }
 
                 try
                 {
-                    Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
-                    Type ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
-                    if (policyType == null || ruleType == null)
+                    object policy = CreatePolicy();
+                    if (policy == null)
                     {
                         _lastError = "Servicio de Firewall de Windows no disponible.";
                         return false;
                     }
+                    dynamic rules = ((dynamic)policy).Rules;
 
-                    dynamic fwPolicy = Activator.CreateInstance(policyType);
-                    dynamic rules = fwPolicy.Rules;
-
-                    HashSet<string> targetExes = CollectAllTargetExecutables();
-
-                    foreach (string exePath in targetExes)
+                    if (!_isLocked)
                     {
-                        if (_blockedExePaths.Contains(exePath))
-                            continue;
+                        SaveDefaultOutboundStateIfMissing(policy);
 
-                        string ruleName = GlobalRulePrefix + ShortHash(exePath);
-                        dynamic rule = Activator.CreateInstance(ruleType);
-                        rule.Name = ruleName;
-                        rule.Description = "Bloqueo de emergencia IPLeak Guard para proteger tu IP real";
-                        rule.ApplicationName = exePath;
-                        rule.Grouping = GlobalRuleGroup;
-                        rule.Protocol = NET_FW_IP_PROTOCOL_ANY;
-                        rule.Direction = NET_FW_RULE_DIR_OUT;
-                        rule.Action = NET_FW_ACTION_BLOCK;
-                        rule.Profiles = NET_FW_PROFILE2_ALL;
-                        rule.Enabled = true;
-
-                        rules.Add(rule);
-                        _blockedExePaths.Add(exePath);
-
-                        string fileName = Path.GetFileName(exePath);
-                        if (!string.IsNullOrEmpty(fileName) &&
-                            _sampleBlockedNames.Count < 6 &&
-                            !_sampleBlockedNames.Contains(fileName))
+                        // Allow rules first, so the VPN can always reconnect once the default flips to BLOCK.
+                        foreach (string exe in CollectWhitelistExecutables())
                         {
-                            _sampleBlockedNames.Add(fileName);
+                            if (_allowedExePaths.Contains(exe)) continue;
+                            AddRule(rules, AllowPrefix, exe, NET_FW_ACTION_ALLOW, GlobalGroup,
+                                "IPLeak Guard: permite reconexión VPN / verificación durante el Kill Switch");
+                            _allowedExePaths.Add(exe);
                         }
+
+                        SetDefaultOutbound(policy, NET_FW_ACTION_BLOCK);
+                        _isLocked = true;
+                        _lockedSince = DateTime.Now;
                     }
 
+                    AddBlockRulesForTargets(rules, CollectAllTargetExecutables());
                     _lastError = "";
                     return true;
                 }
                 catch (Exception ex)
                 {
                     _lastError = ex.Message;
-                    return false;
+                    return _isLocked;
                 }
             }
         }
 
+        /// <summary>
+        /// Adds explicit block rules for processes launched after the lockdown started.
+        /// Safe to call from a background thread.
+        /// </summary>
         public static void SyncNewlyLaunchedProcesses()
         {
-            if (!_isLocked) return;
-            EngageLockdown(null);
+            if (!_isLocked || !IsAdministrator()) return;
+            lock (LockObj)
+            {
+                if (!_isLocked) return;
+                try
+                {
+                    object policy = CreatePolicy();
+                    if (policy == null) return;
+                    dynamic rules = ((dynamic)policy).Rules;
+                    AddBlockRulesForTargets(rules, CollectRunningTargetExecutables());
+                }
+                catch (Exception ex)
+                {
+                    _lastError = ex.Message;
+                }
+            }
         }
 
         public static bool ReleaseLockdown()
@@ -448,38 +210,18 @@ namespace IPLeakWidget
                 _isLocked = false;
                 _lockReason = "";
                 _blockedExePaths.Clear();
+                _allowedExePaths.Clear();
                 _sampleBlockedNames.Clear();
 
-                if (!IsAdministrator())
-                    return false;
+                if (!IsAdministrator()) return false;
 
                 try
                 {
-                    Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
-                    if (policyType == null) return false;
-
-                    dynamic fwPolicy = Activator.CreateInstance(policyType);
-                    dynamic rules = fwPolicy.Rules;
-
-                    List<string> toRemove = new List<string>();
-                    foreach (dynamic rule in rules)
-                    {
-                        try
-                        {
-                            string name = rule.Name as string;
-                            if (!string.IsNullOrEmpty(name) && name.StartsWith(GlobalRulePrefix, StringComparison.OrdinalIgnoreCase))
-                            {
-                                toRemove.Add(name);
-                            }
-                        }
-                        catch { }
-                    }
-
-                    foreach (string name in toRemove)
-                    {
-                        try { rules.Remove(name); } catch { }
-                    }
-
+                    object policy = CreatePolicy();
+                    if (policy == null) return false;
+                    RestoreDefaultOutboundState(policy);
+                    RemoveRulesWithPrefix(policy, BlockPrefix);
+                    RemoveRulesWithPrefix(policy, AllowPrefix);
                     _lastError = "";
                     return true;
                 }
@@ -491,28 +233,217 @@ namespace IPLeakWidget
             }
         }
 
+        /// <summary>
+        /// Emergency restore used by "--restore-network" and on exit: removes every IPLeakGuard rule
+        /// and restores the original default outbound action.
+        /// </summary>
+        public static bool RestoreNetworkNow()
+        {
+            bool a = ReleaseLockdown();
+            bool b = ReleaseAntigravityOnlyLock();
+            return a && b;
+        }
+
         public static void ReleaseAllRulesOnExit()
         {
-            ReleaseLockdown();
-            ReleaseAntigravityOnlyLock();
+            RestoreNetworkNow();
         }
+
+        // ------------------------------------------------------------------
+        // Antigravity-only guard
+        // ------------------------------------------------------------------
+
+        public static bool EngageAntigravityOnlyLock()
+        {
+            lock (LockObj)
+            {
+                _isAgyLocked = true;
+                if (!IsAdministrator())
+                {
+                    _lastError = "Sin Admin: Antigravity solo se bloquea cerrando el proceso (sin regla de Firewall).";
+                    return false;
+                }
+
+                try
+                {
+                    object policy = CreatePolicy();
+                    if (policy == null) return false;
+                    dynamic rules = ((dynamic)policy).Rules;
+
+                    foreach (string exePath in GetAntigravityExecutables(true))
+                    {
+                        if (_agyBlockedPaths.Contains(exePath)) continue;
+                        AddRule(rules, AgyPrefix, exePath, NET_FW_ACTION_BLOCK, AgyGroup,
+                            "IPLeak Guard: bloquea Antigravity IDE mientras navegas con tu IP local");
+                        _agyBlockedPaths.Add(exePath);
+                    }
+                    _lastError = "";
+                    return true;
+                }
+                catch (Exception ex)
+                {
+                    _lastError = ex.Message;
+                    return false;
+                }
+            }
+        }
+
+        public static bool ReleaseAntigravityOnlyLock()
+        {
+            lock (LockObj)
+            {
+                _isAgyLocked = false;
+                _agyBlockedPaths.Clear();
+                if (!IsAdministrator()) return false;
+                try
+                {
+                    object policy = CreatePolicy();
+                    if (policy == null) return false;
+                    RemoveRulesWithPrefix(policy, AgyPrefix);
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        public static bool IsAntigravityCurrentlyRunning()
+        {
+            List<Process> list = GetAntigravityProcesses();
+            bool any = list.Count > 0;
+            foreach (Process p in list) { try { p.Dispose(); } catch { } }
+            return any;
+        }
+
+        /// <summary>
+        /// Closes Antigravity IDE. When graceful=true it first asks the main window to close
+        /// (so the IDE can save state) and only force-kills after the grace period.
+        /// The firewall rule is applied BEFORE this is called, so no traffic leaks during the grace period.
+        /// </summary>
+        public static bool TerminateAntigravityProcesses(bool graceful, int graceMs)
+        {
+            List<Process> targets = GetAntigravityProcesses();
+            if (targets.Count == 0) return false;
+
+            try
+            {
+                if (graceful)
+                {
+                    foreach (Process p in targets)
+                    {
+                        try { if (p.MainWindowHandle != IntPtr.Zero) p.CloseMainWindow(); } catch { }
+                    }
+                    DateTime deadline = DateTime.Now.AddMilliseconds(graceMs);
+                    while (DateTime.Now < deadline)
+                    {
+                        bool allExited = true;
+                        foreach (Process p in targets)
+                        {
+                            try { if (!p.HasExited) { allExited = false; break; } } catch { }
+                        }
+                        if (allExited) break;
+                        System.Threading.Thread.Sleep(250);
+                    }
+                }
+
+                foreach (Process p in targets)
+                {
+                    try { if (!p.HasExited) p.Kill(); } catch { }
+                }
+            }
+            finally
+            {
+                foreach (Process p in targets) { try { p.Dispose(); } catch { } }
+            }
+            return true;
+        }
+
+        public static bool TerminateAntigravityProcesses()
+        {
+            return TerminateAntigravityProcesses(false, 0);
+        }
+
+        private static List<Process> GetAntigravityProcesses()
+        {
+            List<Process> result = new List<Process>();
+            try
+            {
+                foreach (Process p in Process.GetProcessesByName("Antigravity"))
+                    result.Add(p);
+
+                foreach (Process p in Process.GetProcessesByName("language_server"))
+                {
+                    string path = GetProcessImagePathFast(p.Id);
+                    if (!string.IsNullOrEmpty(path) && path.IndexOf(@"\Antigravity\", StringComparison.OrdinalIgnoreCase) >= 0)
+                        result.Add(p);
+                    else
+                        p.Dispose();
+                }
+            }
+            catch { }
+            return result;
+        }
+
+        /// <summary>
+        /// Antigravity binaries are discovered once and cached (the install folder is large,
+        /// scanning it every second was a CPU/disk waste in v1.0).
+        /// </summary>
+        public static HashSet<string> GetAntigravityExecutables(bool refresh)
+        {
+            if (_agyExeCache != null && !refresh) return _agyExeCache;
+
+            HashSet<string> exes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            try
+            {
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                List<string> roots = new List<string>
+                {
+                    Path.Combine(localApp, @"Programs\Antigravity"),
+                    Path.Combine(progFiles, "Antigravity")
+                };
+
+                foreach (Process p in Process.GetProcessesByName("Antigravity"))
+                {
+                    try
+                    {
+                        string path = GetProcessImagePathFast(p.Id);
+                        if (!string.IsNullOrEmpty(path)) roots.Add(Path.GetDirectoryName(path));
+                    }
+                    catch { }
+                    finally { try { p.Dispose(); } catch { } }
+                }
+
+                foreach (string root in roots)
+                {
+                    if (string.IsNullOrEmpty(root) || !Directory.Exists(root)) continue;
+                    foreach (string f in Directory.GetFiles(root, "*.exe", SearchOption.AllDirectories))
+                    {
+                        if (!Path.GetFileName(f).StartsWith("uninstall", StringComparison.OrdinalIgnoreCase))
+                            exes.Add(f);
+                    }
+                }
+            }
+            catch { }
+
+            _agyExeCache = exes;
+            return exes;
+        }
+
+        // ------------------------------------------------------------------
+        // Target / whitelist discovery
+        // ------------------------------------------------------------------
 
         private static HashSet<string> CollectAllTargetExecutables()
         {
-            HashSet<string> result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-            string selfExe = "";
-            try { selfExe = Process.GetCurrentProcess().MainModule.FileName; } catch { }
-
-            // Always include all Antigravity binaries in Global Lockdown too!
-            foreach (string agyExe in GetAntigravityExecutables())
-            {
-                result.Add(agyExe);
-            }
+            HashSet<string> result = CollectRunningTargetExecutables();
+            foreach (string agy in GetAntigravityExecutables(false)) result.Add(agy);
 
             string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             string progFiles86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
             string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
 
             string[] knownTargets = new string[]
             {
@@ -523,72 +454,98 @@ namespace IPLeakWidget
                 Path.Combine(progFiles, @"Mozilla Firefox\firefox.exe"),
                 Path.Combine(progFiles, @"BraveSoftware\Brave-Browser\Application\brave.exe"),
                 Path.Combine(localApp, @"Programs\Opera\opera.exe"),
-                Path.Combine(localApp, @"Programs\Opera GX\opera.exe"),
-                Path.Combine(sys32, "curl.exe"),
-                Path.Combine(sys32, "ping.exe"),
-                Path.Combine(sys32, @"WindowsPowerShell\v1.0\powershell.exe")
+                Path.Combine(localApp, @"Programs\Opera GX\opera.exe")
             };
-
             foreach (string candidate in knownTargets)
             {
-                if (!string.IsNullOrEmpty(candidate) && File.Exists(candidate) && !IsWhitelisted(candidate, selfExe))
-                {
-                    result.Add(candidate);
-                }
+                if (File.Exists(candidate)) result.Add(candidate);
             }
+            return result;
+        }
 
-            Process[] procs = Process.GetProcesses();
-            foreach (Process p in procs)
+        private static HashSet<string> CollectRunningTargetExecutables()
+        {
+            HashSet<string> result = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            string selfExe = GetSelfExe();
+
+            foreach (Process p in Process.GetProcesses())
             {
                 try
                 {
                     if (p.Id <= 4) continue;
                     string exe = GetProcessImagePathFast(p.Id);
                     if (string.IsNullOrEmpty(exe)) continue;
-                    if (!File.Exists(exe)) continue;
+                    if (_blockedExePaths.Contains(exe)) continue;
                     if (IsWhitelisted(exe, selfExe)) continue;
-
                     result.Add(exe);
                 }
                 catch { }
-                finally
-                {
-                    try { p.Dispose(); } catch { }
-                }
+                finally { try { p.Dispose(); } catch { } }
             }
-
             return result;
+        }
+
+        private static List<string> CollectWhitelistExecutables()
+        {
+            List<string> list = new List<string>();
+            string selfExe = GetSelfExe();
+            if (!string.IsNullOrEmpty(selfExe)) list.Add(selfExe);
+
+            foreach (string dir in GetTrustedVpnDirectories())
+            {
+                try
+                {
+                    if (!Directory.Exists(dir)) continue;
+                    foreach (string f in Directory.GetFiles(dir, "*.exe", SearchOption.AllDirectories))
+                        list.Add(f);
+                }
+                catch { }
+            }
+            return list;
+        }
+
+        private static List<string> GetTrustedVpnDirectories()
+        {
+            // Only Program Files locations (admin-writable). In v1.0 any path containing "\proton\vpn\"
+            // was whitelisted, so a user-writable fake folder could escape the Kill Switch.
+            List<string> dirs = new List<string>();
+            string[] bases = new string[]
+            {
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            };
+            string[] vpnFolders = new string[] { @"Proton\VPN", "WireGuard", "OpenVPN", "Mullvad VPN" };
+            foreach (string b in bases)
+            {
+                if (string.IsNullOrEmpty(b)) continue;
+                foreach (string v in vpnFolders) dirs.Add(Path.Combine(b, v));
+            }
+            return dirs;
         }
 
         private static bool IsWhitelisted(string exePath, string selfExe)
         {
             if (string.IsNullOrEmpty(exePath)) return true;
-
             if (!string.IsNullOrEmpty(selfExe) && string.Equals(exePath, selfExe, StringComparison.OrdinalIgnoreCase))
                 return true;
 
-            string lower = exePath.ToLowerInvariant();
-            string fileName = Path.GetFileName(lower);
-
-            if (lower.Contains(@"\proton\vpn\") ||
-                fileName.StartsWith("protonvpn") ||
-                fileName == "openvpn.exe" ||
-                fileName == "wireguard.exe" ||
-                lower.Contains(@"\wireguard\") ||
-                lower.Contains(@"\openvpn\"))
+            foreach (string dir in GetTrustedVpnDirectories())
             {
-                return true;
+                if (exePath.StartsWith(dir + @"\", StringComparison.OrdinalIgnoreCase))
+                    return true;
             }
 
-            string sysRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows).ToLowerInvariant();
-            if (lower.StartsWith(sysRoot + @"\system32\") || lower.StartsWith(sysRoot + @"\"))
+            // Core Windows processes: we don't add explicit block rules for them (that could break
+            // DHCP / the desktop). With DefaultOutboundAction=BLOCK they only keep the network access
+            // granted by Windows' built-in "Core Networking" allow rules (DHCP, DNS).
+            string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
+            if (exePath.StartsWith(sys32 + @"\", StringComparison.OrdinalIgnoreCase))
             {
-                switch (fileName)
+                switch (Path.GetFileName(exePath).ToLowerInvariant())
                 {
                     case "svchost.exe":
                     case "services.exe":
                     case "lsass.exe":
-                    case "lsm.exe":
                     case "wininit.exe":
                     case "winlogon.exe":
                     case "csrss.exe":
@@ -599,18 +556,130 @@ namespace IPLeakWidget
                     case "taskhostw.exe":
                     case "conhost.exe":
                     case "dllhost.exe":
-                    case "spoolsv.exe":
                     case "audiodg.exe":
-                    case "wlanext.exe":
-                    case "dashost.exe":
-                    case "wudfhost.exe":
-                    case "runtimebroker.exe":
                     case "ctfmon.exe":
+                    case "runtimebroker.exe":
                         return true;
                 }
             }
-
             return false;
+        }
+
+        // ------------------------------------------------------------------
+        // Firewall COM helpers
+        // ------------------------------------------------------------------
+
+        private static object CreatePolicy()
+        {
+            Type policyType = Type.GetTypeFromProgID("HNetCfg.FwPolicy2");
+            return policyType == null ? null : Activator.CreateInstance(policyType);
+        }
+
+        private static void AddBlockRulesForTargets(dynamic rules, IEnumerable<string> targets)
+        {
+            foreach (string exePath in targets)
+            {
+                if (_blockedExePaths.Contains(exePath)) continue;
+                try
+                {
+                    AddRule(rules, BlockPrefix, exePath, NET_FW_ACTION_BLOCK, GlobalGroup,
+                        "IPLeak Guard: bloqueo de emergencia para proteger tu IP real");
+                    _blockedExePaths.Add(exePath);
+                    string fileName = Path.GetFileName(exePath);
+                    if (_sampleBlockedNames.Count < 6 && !_sampleBlockedNames.Contains(fileName))
+                        _sampleBlockedNames.Add(fileName);
+                }
+                catch { }
+            }
+        }
+
+        private static void AddRule(dynamic rules, string prefix, string exePath, int action, string group, string description)
+        {
+            Type ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
+            dynamic rule = Activator.CreateInstance(ruleType);
+            rule.Name = prefix + ShortHash(exePath);
+            rule.Description = description;
+            rule.ApplicationName = exePath;
+            rule.Grouping = group;
+            rule.Protocol = NET_FW_IP_PROTOCOL_ANY;
+            rule.Direction = NET_FW_RULE_DIR_OUT;
+            rule.Action = action;
+            rule.Profiles = NET_FW_PROFILE2_ALL;
+            rule.Enabled = true;
+            rules.Add(rule);
+        }
+
+        private static void RemoveRulesWithPrefix(object policy, string prefix)
+        {
+            dynamic rules = ((dynamic)policy).Rules;
+            List<string> toRemove = new List<string>();
+            foreach (dynamic rule in rules)
+            {
+                try
+                {
+                    string name = rule.Name as string;
+                    if (!string.IsNullOrEmpty(name) && name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                        toRemove.Add(name);
+                }
+                catch { }
+            }
+            foreach (string name in toRemove)
+            {
+                try { rules.Remove(name); } catch { }
+            }
+        }
+
+        private static int GetDefaultOutbound(object policy, int profile)
+        {
+            object v = policy.GetType().InvokeMember("DefaultOutboundAction", BindingFlags.GetProperty, null, policy, new object[] { profile });
+            return Convert.ToInt32(v);
+        }
+
+        private static void SetDefaultOutbound(object policy, int action)
+        {
+            foreach (int profile in Profiles)
+            {
+                policy.GetType().InvokeMember("DefaultOutboundAction", BindingFlags.SetProperty, null, policy, new object[] { profile, action });
+            }
+        }
+
+        private static void SaveDefaultOutboundStateIfMissing(object policy)
+        {
+            // Never overwrite: if a previous session crashed while locked, the file holds the ORIGINAL values.
+            if (File.Exists(StateFile)) return;
+            Directory.CreateDirectory(StateDir);
+            StringBuilder sb = new StringBuilder();
+            foreach (int profile in Profiles)
+                sb.Append(profile).Append('=').Append(GetDefaultOutbound(policy, profile)).Append(';');
+            File.WriteAllText(StateFile, sb.ToString());
+        }
+
+        private static void RestoreDefaultOutboundState(object policy)
+        {
+            if (!File.Exists(StateFile)) return;
+            try
+            {
+                string[] pairs = File.ReadAllText(StateFile).Split(new char[] { ';' }, StringSplitOptions.RemoveEmptyEntries);
+                foreach (string pair in pairs)
+                {
+                    string[] kv = pair.Split('=');
+                    if (kv.Length != 2) continue;
+                    int profile = int.Parse(kv[0]);
+                    int action = int.Parse(kv[1]);
+                    policy.GetType().InvokeMember("DefaultOutboundAction", BindingFlags.SetProperty, null, policy, new object[] { profile, action });
+                }
+            }
+            catch
+            {
+                // Corrupt state file: Windows' factory default for outbound is ALLOW.
+                SetDefaultOutbound(policy, NET_FW_ACTION_ALLOW);
+            }
+            try { File.Delete(StateFile); } catch { }
+        }
+
+        private static string GetSelfExe()
+        {
+            try { return Process.GetCurrentProcess().MainModule.FileName; } catch { return ""; }
         }
 
         private static string GetProcessImagePathFast(int pid)
@@ -621,11 +690,7 @@ namespace IPLeakWidget
             {
                 StringBuilder sb = new StringBuilder(1024);
                 int size = sb.Capacity;
-                if (QueryFullProcessImageName(hProc, 0, sb, ref size))
-                {
-                    return sb.ToString(0, size);
-                }
-                return "";
+                return QueryFullProcessImageName(hProc, 0, sb, ref size) ? sb.ToString(0, size) : "";
             }
             finally
             {
@@ -639,8 +704,7 @@ namespace IPLeakWidget
             {
                 byte[] bytes = sha.ComputeHash(Encoding.UTF8.GetBytes(input.ToLowerInvariant()));
                 StringBuilder sb = new StringBuilder(16);
-                for (int i = 0; i < 8; i++)
-                    sb.Append(bytes[i].ToString("x2"));
+                for (int i = 0; i < 8; i++) sb.Append(bytes[i].ToString("x2"));
                 return sb.ToString();
             }
         }

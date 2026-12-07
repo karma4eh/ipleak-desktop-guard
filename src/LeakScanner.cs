@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
+using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text;
@@ -16,14 +17,27 @@ namespace IPLeakWidget
     {
         private static readonly Random Rng = new Random();
         private static readonly object RngLock = new object();
+        private static readonly HttpClient SharedHttp = CreateSharedHttpClient();
+
+        private static HttpClient CreateSharedHttpClient()
+        {
+            HttpClientHandler handler = new HttpClientHandler
+            {
+                UseCookies = false,
+                AutomaticDecompression = DecompressionMethods.GZip | DecompressionMethods.Deflate
+            };
+            HttpClient client = new HttpClient(handler);
+            client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "IPLeakDesktopWidget/1.1");
+            client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
+            client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true, NoStore = true };
+            client.Timeout = TimeSpan.FromSeconds(10);
+            return client;
+        }
 
         /// <summary>
-        /// Ultra-lightweight (~300 bytes) heartbeat check to detect silent IP or country changes
-        /// with virtually zero CPU/network usage.
-        /// </summary>
-        /// <summary>
         /// Zero-network-cost (< 0.5ms) local check for an active VPN tunnel interface (e.g. ProTUN / WireGuard / OpenVPN).
-        /// Used by the 1-second watchdog to slam the Kill Switch shut immediately if the VPN tunnel drops.
+        /// Filters out Windows transition/virtualization adapters (Teredo, ISATAP, Hyper-V, VMware, Bluetooth)
+        /// and requires an assigned non-APIPA IPv4 address on the tunnel interface.
         /// </summary>
         public static bool IsLocalVpnTunnelActive(out string adapterName)
         {
@@ -37,19 +51,52 @@ namespace IPLeakWidget
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
                     string desc = (nic.Name + " " + nic.Description).ToLowerInvariant();
+                    if (IsIgnoredVirtualAdapter(desc)) continue;
+
                     bool isVpn = desc.Contains("protun") || desc.Contains("proton") ||
                                  desc.Contains("wireguard") || desc.Contains("wintun") ||
-                                 desc.Contains("tun") || desc.Contains("tap") ||
-                                 desc.Contains("vpn") || desc.Contains("nord") ||
+                                 desc.Contains("openvpn") || desc.Contains("nordlynx") ||
                                  desc.Contains("mullvad") || desc.Contains("surfshark") ||
-                                 desc.Contains("eddie") || desc.Contains("openvpn") ||
-                                 nic.NetworkInterfaceType == NetworkInterfaceType.Ppp ||
-                                 (int)nic.NetworkInterfaceType == 53; // PropVirtual (ProTUN)
+                                 desc.Contains("eddie") || desc.Contains("tailscale") ||
+                                 desc.Contains("tap-windows") || desc.Contains("vpn") ||
+                                 nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
 
-                    if (isVpn)
+                    if (isVpn && HasValidIpv4Address(nic))
                     {
                         adapterName = nic.Name;
                         return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
+        private static bool IsIgnoredVirtualAdapter(string descLower)
+        {
+            return descLower.Contains("teredo") ||
+                   descLower.Contains("isatap") ||
+                   descLower.Contains("6to4") ||
+                   descLower.Contains("iphttps") ||
+                   descLower.Contains("hyper-v") ||
+                   descLower.Contains("vethernet") ||
+                   descLower.Contains("vmware") ||
+                   descLower.Contains("virtualbox") ||
+                   descLower.Contains("bluetooth") ||
+                   descLower.Contains("kernel debug");
+        }
+
+        private static bool HasValidIpv4Address(NetworkInterface nic)
+        {
+            try
+            {
+                foreach (UnicastIPAddressInformation uni in nic.GetIPProperties().UnicastAddresses)
+                {
+                    if (uni.Address.AddressFamily == AddressFamily.InterNetwork)
+                    {
+                        string ip = uni.Address.ToString();
+                        if (!ip.StartsWith("127.") && !ip.StartsWith("169.254."))
+                            return true;
                     }
                 }
             }
@@ -127,12 +174,14 @@ namespace IPLeakWidget
                     if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback) continue;
 
                     string desc = (nic.Name + " " + nic.Description).ToLowerInvariant();
-                    bool looksLikeVpn = desc.Contains("wireguard") || desc.Contains("tun") ||
-                                        desc.Contains("tap") || desc.Contains("wintun") ||
-                                        desc.Contains("vpn") || desc.Contains("proton") ||
-                                        desc.Contains("nord") || desc.Contains("mullvad") ||
-                                        desc.Contains("surfshark") || desc.Contains("eddie") ||
-                                        desc.Contains("openvpn") || desc.Contains("tailscale") ||
+                    if (IsIgnoredVirtualAdapter(desc)) continue;
+
+                    bool looksLikeVpn = desc.Contains("protun") || desc.Contains("proton") ||
+                                        desc.Contains("wireguard") || desc.Contains("wintun") ||
+                                        desc.Contains("openvpn") || desc.Contains("nordlynx") ||
+                                        desc.Contains("mullvad") || desc.Contains("surfshark") ||
+                                        desc.Contains("eddie") || desc.Contains("tailscale") ||
+                                        desc.Contains("tap-windows") || desc.Contains("vpn") ||
                                         nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
 
                     if (looksLikeVpn && string.IsNullOrEmpty(stun.VpnAdapterName))
@@ -164,26 +213,27 @@ namespace IPLeakWidget
             IpDetails d = await FetchIpLeakJsonAsync("https://ipv4.ipleak.net/json/", 5000);
             if (d.Reachable) return d;
 
+            // Encrypted HTTPS fallback (never plaintext HTTP)
             try
             {
-                string raw = await HttpGetAsync("http://ip-api.com/json/?fields=status,country,countryCode,regionName,city,isp,as,query", 4000);
+                string raw = await HttpGetAsync("https://ipwho.is/", 4000);
                 if (!string.IsNullOrEmpty(raw))
                 {
                     JavaScriptSerializer ser = new JavaScriptSerializer();
                     Dictionary<string, object> map = ser.Deserialize<Dictionary<string, object>>(raw);
-                    if (map != null && GetStr(map, "status") == "success")
+                    if (map != null && map.ContainsKey("success") && Convert.ToBoolean(map["success"]))
                     {
-                        d.Ip = GetStr(map, "query");
+                        d.Ip = GetStr(map, "ip");
                         d.CountryName = GetStr(map, "country");
-                        d.CountryCode = GetStr(map, "countryCode");
-                        d.RegionName = GetStr(map, "regionName");
+                        d.CountryCode = GetStr(map, "country_code").ToUpperInvariant();
+                        d.RegionName = GetStr(map, "region");
                         d.CityName = GetStr(map, "city");
-                        d.IspName = GetStr(map, "isp");
-                        string asFull = GetStr(map, "as");
-                        if (!string.IsNullOrEmpty(asFull))
+                        if (map.ContainsKey("connection") && map["connection"] is Dictionary<string, object>)
                         {
-                            int sp = asFull.IndexOf(' ');
-                            d.Asn = sp > 0 ? asFull.Substring(0, sp) : asFull;
+                            Dictionary<string, object> conn = (Dictionary<string, object>)map["connection"];
+                            d.IspName = GetStr(conn, "isp");
+                            string asn = GetStr(conn, "asn");
+                            if (!string.IsNullOrEmpty(asn)) d.Asn = "AS" + asn;
                         }
                         d.Reachable = !string.IsNullOrEmpty(d.Ip);
                     }
@@ -784,33 +834,21 @@ namespace IPLeakWidget
                    s.Contains("adguard") || s.Contains("controld");
         }
 
-        private static Task<string> HttpGetAsync(string url, int timeoutMs)
+        private static async Task<string> HttpGetAsync(string url, int timeoutMs)
         {
-            return Task.Run(() =>
+            try
             {
-                try
+                using (CancellationTokenSource cts = new CancellationTokenSource(timeoutMs))
+                using (HttpResponseMessage resp = await SharedHttp.GetAsync(url, HttpCompletionOption.ResponseContentRead, cts.Token).ConfigureAwait(false))
                 {
-                    HttpWebRequest req = (HttpWebRequest)WebRequest.Create(url);
-                    req.Method = "GET";
-                    req.UserAgent = "IPLeakDesktopWidget/1.1";
-                    req.Accept = "application/json";
-                    req.Timeout = timeoutMs;
-                    req.ReadWriteTimeout = timeoutMs;
-                    req.KeepAlive = false;
-                    req.CachePolicy = new System.Net.Cache.RequestCachePolicy(System.Net.Cache.RequestCacheLevel.NoCacheNoStore);
-
-                    using (HttpWebResponse resp = (HttpWebResponse)req.GetResponse())
-                    using (Stream stream = resp.GetResponseStream())
-                    using (StreamReader reader = new StreamReader(stream, Encoding.UTF8))
-                    {
-                        return reader.ReadToEnd();
-                    }
+                    if (!resp.IsSuccessStatusCode) return "";
+                    return await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
                 }
-                catch
-                {
-                    return "";
-                }
-            });
+            }
+            catch
+            {
+                return "";
+            }
         }
 
         private static string RandomAlphaNum(int length)
