@@ -28,6 +28,7 @@ namespace IPLeakWidget
 
             ServicePointManager.DefaultConnectionLimit = 20;
             ServicePointManager.Expect100Continue = false;
+            ServicePointManager.DnsRefreshTimeout = 5000;
 
             string arg0 = (args != null && args.Length > 0) ? args[0] : "";
 

@@ -152,6 +152,8 @@ namespace IPLeakWidget
                     if (!_isLocked)
                     {
                         SaveDefaultOutboundStateIfMissing(policy);
+                        RemoveRulesWithPrefix(policy, BlockPrefix);
+                        RemoveRulesWithPrefix(policy, AllowPrefix);
 
                         // Allow rules first, so the VPN can always reconnect once the default flips to BLOCK.
                         foreach (string exe in CollectWhitelistExecutables())
@@ -268,6 +270,8 @@ namespace IPLeakWidget
                 {
                     object policy = CreatePolicy();
                     if (policy == null) return false;
+                    if (_agyBlockedPaths.Count == 0)
+                        RemoveRulesWithPrefix(policy, AgyPrefix);
                     dynamic rules = ((dynamic)policy).Rules;
 
                     foreach (string exePath in GetAntigravityExecutables(true))

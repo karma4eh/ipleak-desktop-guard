@@ -30,6 +30,7 @@ namespace IPLeakWidget
             client.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", "IPLeakDesktopWidget/1.1");
             client.DefaultRequestHeaders.TryAddWithoutValidation("Accept", "application/json");
             client.DefaultRequestHeaders.CacheControl = new System.Net.Http.Headers.CacheControlHeaderValue { NoCache = true, NoStore = true };
+            client.DefaultRequestHeaders.ConnectionClose = true;
             client.Timeout = TimeSpan.FromSeconds(10);
             return client;
         }

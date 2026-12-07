@@ -1135,9 +1135,9 @@ namespace IPLeakWidget
 
             r.StatusTitle = "PROTEGIDO EN USA (ANTIGRAVITY LIBRE)";
 
-            if (KillSwitchManager.IsLocked)
+            if (KillSwitchManager.IsLocked || _isEmergencyAlertActive)
             {
-                if (_config.AutoUnlockWhenSafeUsa)
+                if (_config.AutoUnlockWhenSafeUsa || !KillSwitchManager.IsLocked)
                 {
                     EmergencySiren.StopSiren();
                     KillSwitchManager.ReleaseLockdown();
