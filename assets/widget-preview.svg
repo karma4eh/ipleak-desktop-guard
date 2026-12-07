@@ -1,0 +1,181 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1180 510" width="100%" height="auto">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="50%" stop-color="#0B1324"/>
+      <stop offset="100%" stop-color="#090D1A"/>
+    </linearGradient>
+    <filter id="shadow" x="-8%" y="-8%" width="116%" height="120%">
+      <feDropShadow dx="0" dy="10" stdDeviation="12" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+
+  <!-- Canvas Backdrop -->
+  <rect width="1180" height="510" rx="16" fill="url(#bgGrad)"/>
+
+  <!-- Top Showcase Title -->
+  <text x="590" y="34" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, Inter, system-ui, sans-serif" font-size="13" font-weight="600" letter-spacing="1.8">
+    IPLEAK DESKTOP GUARD · ARQUITECTURA NATIVA WIN32 / .NET (~118 KB · 0.0% IDLE CPU)
+  </text>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 1: PROTECTED IN USA (FULL VPN KILL SWITCH ARMED)                   -->
+  <!-- ======================================================================= -->
+  <g transform="translate(30, 56)" filter="url(#shadow)">
+    <rect width="356" height="418" rx="12" fill="#0F172A" stroke="#334155" stroke-width="1.5"/>
+
+    <!-- Header -->
+    <circle cx="20" cy="20" r="4.5" fill="#22C55E"/>
+    <text x="32" y="24" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">IPLEAK</text>
+    <rect x="80" y="11" width="92" height="18" rx="4" fill="#082F20" stroke="#22C55E" stroke-width="1"/>
+    <text x="126" y="23.5" text-anchor="middle" fill="#22C55E" font-family="Consolas, monospace" font-size="9.5" font-weight="700">KILL-SW ON</text>
+    <text x="180" y="23.5" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="10">09:30:12</text>
+    <text x="336" y="24" text-anchor="end" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="12">⟳  👁  🔒  ▴  ⚙</text>
+
+    <!-- 2-Mode Switcher -->
+    <rect x="12" y="37" width="332" height="27" rx="6" fill="#0A0F1D" stroke="#334155"/>
+    <rect x="14" y="39" width="163" height="23" rx="5" fill="#0F5234" stroke="#22C55E"/>
+    <text x="95" y="54" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">VPN USA (Kill Switch)</text>
+    <text x="262" y="54" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="10">Mi IP (Bloq. Antigravity)</text>
+
+    <!-- Verdict Banner -->
+    <rect x="12" y="73" width="332" height="52" rx="8" fill="#082F20" stroke="#22C55E" stroke-opacity="0.6"/>
+    <circle cx="34" cy="99" r="13" fill="#22C55E" fill-opacity="0.2"/>
+    <text x="34" y="103.5" text-anchor="middle" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="13" font-weight="700">✔</text>
+    <text x="56" y="92" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">PROTEGIDO EN USA (ANTIGRAVITY LIBRE)</text>
+    <text x="56" y="110" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10">Túnel ProTUN · IP EE.UU., STUN UDP y DNS seguros</text>
+
+    <!-- IPv4 Card -->
+    <rect x="12" y="134" width="332" height="82" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="150" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">TU DIRECCIÓN IP PÚBLICA (IPv4)</text>
+    <rect x="298" y="139" width="36" height="16" rx="4" fill="#082F20" stroke="#22C55E"/>
+    <text x="316" y="150.5" text-anchor="middle" fill="#22C55E" font-family="Consolas, monospace" font-size="9.5" font-weight="700">US</text>
+    <text x="23" y="175" fill="#38BDF8" font-family="Consolas, monospace" font-size="18" font-weight="700">198.51.100.42</text>
+    <text x="23" y="193" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10.2">Ashburn, Virginia, United States</text>
+    <text x="23" y="208" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="10">Proton VPN Gateway (AS212238)</text>
+
+    <!-- IPv6 + STUN Card -->
+    <rect x="12" y="225" width="332" height="86" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="243" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">IPv6 EXTERNA</text>
+    <text x="108" y="243" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Bloqueada / No activa (Sin fuga IPv6)</text>
+    <line x1="23" y1="254" x2="333" y2="254" stroke="#28364C"/>
+    <text x="23" y="272" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">WebRTC / STUN</text>
+    <text x="108" y="272" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">198.51.100.42 (Coincide con IPv4)</text>
+    <text x="23" y="297" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">✔ Túnel ProTUN activo · Antigravity permitido en USA</text>
+
+    <!-- DNS Card -->
+    <rect x="12" y="320" width="332" height="86" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="336" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">DETECCIÓN DE SERVIDORES DNS (2)</text>
+    <text x="333" y="336" text-anchor="end" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.2">Túnel: 1s · IP: 15s</text>
+    <circle cx="27" cy="355" r="3.5" fill="#22C55E"/>
+    <text x="37" y="359" fill="#F1F5F9" font-family="Consolas, monospace" font-size="11" font-weight="700">198.51.100.40</text>
+    <text x="37" y="373" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="9.5">Proton VPN DNS Resolver (AS212238)</text>
+    <rect x="301" y="347" width="32" height="14" rx="3" fill="#082F20" stroke="#22C55E"/>
+    <text x="317" y="357.5" text-anchor="middle" fill="#22C55E" font-family="Consolas, monospace" font-size="9" font-weight="700">US</text>
+    <text x="178" y="396" text-anchor="middle" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5">1. Modo Blindaje VPN USA (Trabajo IDE)</text>
+  </g>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 2: LOCAL IP MODE (NORMAL INTERNET FREE · ANTIGRAVITY BLOCKED)      -->
+  <!-- ======================================================================= -->
+  <g transform="translate(412, 56)" filter="url(#shadow)">
+    <rect width="356" height="418" rx="12" fill="#0F172A" stroke="#0E7490" stroke-width="1.5"/>
+
+    <!-- Header -->
+    <circle cx="20" cy="20" r="4.5" fill="#38BDF8"/>
+    <text x="32" y="24" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">IPLEAK</text>
+    <rect x="80" y="11" width="92" height="18" rx="4" fill="#0E2E4A" stroke="#38BDF8" stroke-width="1"/>
+    <text x="126" y="23.5" text-anchor="middle" fill="#38BDF8" font-family="Consolas, monospace" font-size="9.5" font-weight="700">AGY BLOQ.</text>
+    <text x="180" y="23.5" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="10">11:14:05</text>
+    <text x="336" y="24" text-anchor="end" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="12">⟳  👁  🔒  ▴  ⚙</text>
+
+    <!-- 2-Mode Switcher -->
+    <rect x="12" y="37" width="332" height="27" rx="6" fill="#0A0F1D" stroke="#334155"/>
+    <text x="95" y="54" text-anchor="middle" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="10">VPN USA (Kill Switch)</text>
+    <rect x="179" y="39" width="163" height="23" rx="5" fill="#0C4A6E" stroke="#38BDF8"/>
+    <text x="260" y="54" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Mi IP (Bloq. Antigravity)</text>
+
+    <!-- Verdict Banner -->
+    <rect x="12" y="73" width="332" height="52" rx="8" fill="#0E2E4A" stroke="#38BDF8" stroke-opacity="0.65"/>
+    <circle cx="34" cy="99" r="13" fill="#38BDF8" fill-opacity="0.2"/>
+    <text x="34" y="103.5" text-anchor="middle" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="13" font-weight="700">!</text>
+    <text x="56" y="92" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="11.2" font-weight="700">MODO MI IP · ANTIGRAVITY BLOQUEADO</text>
+    <text x="56" y="110" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10">Internet normal libre · Antigravity IDE impedido</text>
+
+    <!-- IPv4 Card -->
+    <rect x="12" y="134" width="332" height="82" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="150" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">TU DIRECCIÓN IP PÚBLICA (IPv4)</text>
+    <rect x="298" y="139" width="36" height="16" rx="4" fill="#0E2E4A" stroke="#38BDF8"/>
+    <text x="316" y="150.5" text-anchor="middle" fill="#38BDF8" font-family="Consolas, monospace" font-size="9.5" font-weight="700">CO</text>
+    <text x="23" y="175" fill="#38BDF8" font-family="Consolas, monospace" font-size="18" font-weight="700">203.0.113.85</text>
+    <text x="23" y="193" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10.2">Conexión Residencial Directa (Sin VPN)</text>
+    <text x="23" y="208" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="10">ISP Local · Navegación y Juegos Libres</text>
+
+    <!-- IPv6 + STUN Card -->
+    <rect x="12" y="225" width="332" height="86" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="243" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">FIREWALL AGY</text>
+    <text x="108" y="243" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Antigravity.exe + language_server (0 B)</text>
+    <line x1="23" y1="254" x2="333" y2="254" stroke="#28364C"/>
+    <text x="23" y="272" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">GUARDIA 0.5s</text>
+    <text x="108" y="272" fill="#22C55E" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Activo · Impide abrir el IDE por error</text>
+    <text x="23" y="297" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="9.8" font-weight="700">Antigravity IDE bloqueado · Resto de apps libres</text>
+
+    <!-- Auto Rearm Info Card -->
+    <rect x="12" y="320" width="332" height="86" rx="8" fill="#1A253A" stroke="#334155"/>
+    <text x="23" y="336" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">REARME AUTOMÁTICO INTELIGENTE</text>
+    <text x="333" y="336" text-anchor="end" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.2">AGY Guard: 0.5s</text>
+    <circle cx="27" cy="356" r="3.5" fill="#38BDF8"/>
+    <text x="37" y="360" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="600">Al volver a conectar Proton VPN (USA)</text>
+    <text x="37" y="375" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="9.5">Desbloquea Antigravity y rearma Kill Switch solo</text>
+    <text x="178" y="396" text-anchor="middle" fill="#64748B" font-family="Segoe UI, sans-serif" font-size="9.5">2. Modo Mi IP Local (Navegación sin VPN)</text>
+  </g>
+
+  <!-- ======================================================================= -->
+  <!-- CARD 3: EMERGENCY KILL SWITCH & SIREN LOCKDOWN                          -->
+  <!-- ======================================================================= -->
+  <g transform="translate(794, 56)" filter="url(#shadow)">
+    <rect width="356" height="418" rx="12" fill="#1A090E" stroke="#EF4444" stroke-width="2"/>
+
+    <!-- Crimson Header -->
+    <rect x="1" y="1" width="354" height="52" rx="11" fill="#B91C1C"/>
+    <text x="16" y="23" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="11.5" font-weight="700">¡EMERGENCIA! INTERNET BLOQUEADO</text>
+    <text x="16" y="41" fill="#FEE2E2" font-family="Segoe UI, sans-serif" font-size="9.8">Caída del túnel VPN o cambio de IP fuera de USA</text>
+
+    <!-- Firewall Status -->
+    <rect x="12" y="64" width="332" height="48" rx="7" fill="#0C3424" stroke="#22C55E"/>
+    <text x="23" y="82" fill="#4ADE80" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">KILL SWITCH: 42 PROCESOS BLOQUEADOS</text>
+    <text x="23" y="100" fill="#CBD5E1" font-family="Segoe UI, sans-serif" font-size="9.2">Solo Proton VPN permitido para reconectar a EE.UU.</text>
+
+    <!-- Alert Details -->
+    <rect x="12" y="122" width="332" height="148" rx="8" fill="#261017" stroke="#7F1D1D"/>
+    <text x="24" y="145" fill="#F87171" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">ESTADO TÚNEL:</text>
+    <text x="122" y="145" fill="#FCA5A5" font-family="Consolas, monospace" font-size="11.5" font-weight="700">ProTUN Desconectado</text>
+
+    <text x="24" y="172" fill="#F87171" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">ALARMA AUDIO:</text>
+    <text x="122" y="172" fill="#FDE047" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Sirena PCM Sintetizada Activa</text>
+
+    <text x="24" y="199" fill="#F87171" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">ANTIGRAVITY:</text>
+    <text x="122" y="199" fill="#F1F5F9" font-family="Segoe UI, sans-serif" font-size="10.2" font-weight="700">Cerrado y Sellado (0 paquetes)</text>
+
+    <text x="24" y="226" fill="#F87171" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">AUTO-DESBLOQ:</text>
+    <text x="122" y="226" fill="#38BDF8" font-family="Segoe UI, sans-serif" font-size="10" font-weight="700">Sondeando cada 4s (Espera USA)</text>
+
+    <text x="24" y="252" fill="#94A3B8" font-family="Segoe UI, sans-serif" font-size="9.2">Restauración automática al confirmar IP EE.UU. segura</text>
+
+    <!-- Switch to Local IP Button -->
+    <rect x="12" y="282" width="332" height="36" rx="7" fill="#075985" stroke="#38BDF8"/>
+    <text x="178" y="304" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="10" font-weight="700">Usar mi IP sin VPN (Bloquear SOLO Antigravity)</text>
+
+    <!-- Bottom 3 Buttons -->
+    <rect x="12" y="328" width="105" height="38" rx="7" fill="#B91C1C" stroke="#FCA5A5"/>
+    <text x="64.5" y="351" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">Silenciar Sirena</text>
+
+    <rect x="125" y="328" width="105" height="38" rx="7" fill="#1E293B" stroke="#475569"/>
+    <text x="177.5" y="351" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">Verificar Ahora</text>
+
+    <rect x="238" y="328" width="106" height="38" rx="7" fill="#1E293B" stroke="#475569"/>
+    <text x="291" y="351" text-anchor="middle" fill="#FFFFFF" font-family="Segoe UI, sans-serif" font-size="9.5" font-weight="700">Desbloquear</text>
+
+    <text x="178" y="396" text-anchor="middle" fill="#FCA5A5" font-family="Segoe UI, sans-serif" font-size="9.5">3. Bloqueo Fail-Closed (&lt; 50ms) + Sirena</text>
+  </g>
+</svg>

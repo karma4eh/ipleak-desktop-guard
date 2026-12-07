@@ -1,0 +1,14 @@
+# Build outputs & local binaries
+dist/
+*.exe
+*.pdb
+*.ico
+
+# Local runtime state & user window coordinates
+widget_config.json
+
+# OS / Editor files
+.vs/
+.vscode/
+Thumbs.db
+.DS_Store

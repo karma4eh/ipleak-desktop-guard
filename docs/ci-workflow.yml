@@ -1,0 +1,33 @@
+name: Windows Native Build
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Compile Native Win64 Widget (csc.exe)
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build standalone executable
+        shell: powershell
+        run: |
+          powershell -ExecutionPolicy Bypass -File .\build.ps1
+          if (-not (Test-Path ".\dist\IPLeakWidget.exe")) {
+            throw "Binary dist\IPLeakWidget.exe was not produced!"
+          }
+          $sizeKb = [math]::Round((Get-Item ".\dist\IPLeakWidget.exe").Length / 1KB, 1)
+          Write-Host "Successfully compiled IPLeakWidget.exe ($sizeKb KB)"
+
+      - name: Upload compiled binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: IPLeakWidget-win-x64
+          path: dist/IPLeakWidget.exe
