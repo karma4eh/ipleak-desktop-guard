@@ -564,9 +564,24 @@ namespace IPLeakWidget
                     return true;
             }
 
+            // Never create firewall BLOCK rules against Windows Defender / Windows Security binaries!
+            // Blocking MsMpEng.exe / MpDefenderCoreService.exe triggers Defender's self-protection
+            // signature (Behavior:Win32/WDBlockFirewallRule.P) and impairs OS antivirus cloud checks.
+            string progDataDef = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), @"Microsoft\Windows Defender");
+            string pfDef = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Windows Defender");
+            string pfDefAtp = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "Windows Defender Advanced Threat Protection");
+            string pf86Def = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86), "Windows Defender");
+
+            if (exePath.StartsWith(progDataDef + @"\", StringComparison.OrdinalIgnoreCase) ||
+                exePath.StartsWith(pfDef + @"\", StringComparison.OrdinalIgnoreCase) ||
+                exePath.StartsWith(pfDefAtp + @"\", StringComparison.OrdinalIgnoreCase) ||
+                exePath.StartsWith(pf86Def + @"\", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+
             // Core Windows processes: we don't add explicit block rules for them (that could break
-            // DHCP / the desktop). With DefaultOutboundAction=BLOCK they only keep the network access
-            // granted by Windows' built-in "Core Networking" allow rules (DHCP, DNS).
+            // DHCP / the desktop / Windows Security Health).
             string sys32 = Environment.GetFolderPath(Environment.SpecialFolder.System);
             if (exePath.StartsWith(sys32 + @"\", StringComparison.OrdinalIgnoreCase))
             {
@@ -588,6 +603,10 @@ namespace IPLeakWidget
                     case "audiodg.exe":
                     case "ctfmon.exe":
                     case "runtimebroker.exe":
+                    case "securityhealthservice.exe":
+                    case "securityhealthsystray.exe":
+                    case "securityhealthhost.exe":
+                    case "smartscreen.exe":
                         return true;
                 }
             }
