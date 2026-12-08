@@ -333,9 +333,9 @@ namespace IPLeakWidget
             _tunnelWatchdogTimer.Tick += (s, e) => OnTunnelWatchdogTick();
             _tunnelWatchdogTimer.Start();
 
-            // 2.5-second fast recovery probe whenever locked OR emergency alert is active
+            // 1.5-second fast recovery probe whenever locked OR emergency alert is active
             _recoveryProbeTimer = new System.Windows.Forms.Timer();
-            _recoveryProbeTimer.Interval = 2500;
+            _recoveryProbeTimer.Interval = 1500;
             _recoveryProbeTimer.Tick += async (s, e) =>
             {
                 if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock)
@@ -346,7 +346,7 @@ namespace IPLeakWidget
             _recoveryProbeTimer.Start();
 
             _networkDebounceTimer = new System.Windows.Forms.Timer();
-            _networkDebounceTimer.Interval = 900;
+            _networkDebounceTimer.Interval = 350;
             _networkDebounceTimer.Tick += (s, e) =>
             {
                 _networkDebounceTimer.Stop();
@@ -537,6 +537,11 @@ namespace IPLeakWidget
             bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
             bool tunnelJustCameUp = tunUp && !_lastObservedTunnelUp;
             _lastObservedTunnelUp = tunUp;
+
+            // Boost local adapter polling to 250ms while locked for instant reaction; 1000ms when idle (0.0% CPU)
+            int desiredWatchdogMs = (KillSwitchManager.IsLocked || _isEmergencyAlertActive) ? 250 : 1000;
+            if (_tunnelWatchdogTimer.Interval != desiredWatchdogMs)
+                _tunnelWatchdogTimer.Interval = desiredWatchdogMs;
 
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {

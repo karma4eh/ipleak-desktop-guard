@@ -26,8 +26,9 @@ namespace IPLeakWidget
                 ServicePointManager.SecurityProtocol = (SecurityProtocolType)3072;
             }
 
-            ServicePointManager.DefaultConnectionLimit = 20;
+            ServicePointManager.DefaultConnectionLimit = 32;
             ServicePointManager.Expect100Continue = false;
+            ServicePointManager.UseNagleAlgorithm = false;
             ServicePointManager.DnsRefreshTimeout = 5000;
 
             string arg0 = (args != null && args.Length > 0) ? args[0] : "";
