@@ -46,6 +46,8 @@ namespace IPLeakWidget
         private const int NET_FW_RULE_DIR_OUT = 2;
         private const int NET_FW_ACTION_BLOCK = 0;
         private const int NET_FW_ACTION_ALLOW = 1;
+        private const int NET_FW_IP_PROTOCOL_TCP = 6;
+        private const int NET_FW_IP_PROTOCOL_UDP = 17;
         private const int NET_FW_IP_PROTOCOL_ANY = 256;
         private const int NET_FW_PROFILE2_ALL = 0x7FFFFFFF;
         private static readonly int[] Profiles = new int[] { 1, 2, 4 }; // Domain, Private, Public
@@ -129,6 +131,11 @@ namespace IPLeakWidget
         /// </summary>
         public static bool EngageLockdown(string reason)
         {
+            return EngageLockdownInternal(reason, false);
+        }
+
+        public static bool EngageLockdownInternal(string reason, bool keepIdeAliveForSelfTest)
+        {
             lock (LockObj)
             {
                 if (!string.IsNullOrEmpty(reason)) _lockReason = reason;
@@ -155,21 +162,39 @@ namespace IPLeakWidget
                         RemoveRulesWithPrefix(policy, BlockPrefix);
                         RemoveRulesWithPrefix(policy, AllowPrefix);
 
-                        // Allow rules first, so the VPN can always reconnect once the default flips to BLOCK.
+                        // Allow rules first, so the VPN tunnel, DNS resolution, and widget checks work reliably.
                         foreach (string exe in CollectWhitelistExecutables())
                         {
                             if (_allowedExePaths.Contains(exe)) continue;
                             AddRule(rules, AllowPrefix, exe, NET_FW_ACTION_ALLOW, GlobalGroup,
-                                "IPLeak Guard: permite reconexión VPN / verificación durante el Kill Switch");
+                                "IPLeak Guard: permite reconexión VPN y verificación de estado");
                             _allowedExePaths.Add(exe);
                         }
+
+                        if (keepIdeAliveForSelfTest)
+                        {
+                            foreach (string agy in GetAntigravityExecutables(false))
+                            {
+                                if (_allowedExePaths.Contains(agy)) continue;
+                                AddRule(rules, AllowPrefix, agy, NET_FW_ACTION_ALLOW, GlobalGroup, "SelfTest temporary allow");
+                                _allowedExePaths.Add(agy);
+                            }
+                        }
+
+                        AddCoreTunnelAndDnsAllowRules(rules);
 
                         SetDefaultOutbound(policy, NET_FW_ACTION_BLOCK);
                         _isLocked = true;
                         _lockedSince = DateTime.Now;
                     }
 
-                    AddBlockRulesForTargets(rules, CollectAllTargetExecutables());
+                    HashSet<string> targets = CollectAllTargetExecutables();
+                    if (keepIdeAliveForSelfTest)
+                    {
+                        foreach (string agy in GetAntigravityExecutables(false))
+                            targets.Remove(agy);
+                    }
+                    AddBlockRulesForTargets(rules, targets);
                     _lastError = "";
                     return true;
                 }
@@ -595,6 +620,44 @@ namespace IPLeakWidget
                 }
                 catch { }
             }
+        }
+
+        private static void AddCoreTunnelAndDnsAllowRules(dynamic rules)
+        {
+            string svchost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "svchost.exe");
+
+            // 1. WireGuardNT / kernel tunnel transport uses "System" over UDP
+            AddPortRule(rules, AllowPrefix + "sys_udp", "System", null, NET_FW_IP_PROTOCOL_UDP, null,
+                "IPLeak Guard: transporte UDP del controlador de túnel VPN");
+
+            // 2. Windows DNS Client (svchost / dnscache) on port 53 UDP & TCP + DHCP 67/68
+            if (File.Exists(svchost))
+            {
+                AddPortRule(rules, AllowPrefix + "dns_udp", svchost, "dnscache", NET_FW_IP_PROTOCOL_UDP, "53",
+                    "IPLeak Guard: resolución DNS UDP para reconexión y verificación");
+                AddPortRule(rules, AllowPrefix + "dns_tcp", svchost, "dnscache", NET_FW_IP_PROTOCOL_TCP, "53",
+                    "IPLeak Guard: resolución DNS TCP para reconexión y verificación");
+                AddPortRule(rules, AllowPrefix + "dhcp_udp", svchost, null, NET_FW_IP_PROTOCOL_UDP, "67,68",
+                    "IPLeak Guard: configuración DHCP de interfaz");
+            }
+        }
+
+        private static void AddPortRule(dynamic rules, string ruleName, string appName, string serviceName, int protocol, string remotePorts, string description)
+        {
+            Type ruleType = Type.GetTypeFromProgID("HNetCfg.FWRule");
+            dynamic rule = Activator.CreateInstance(ruleType);
+            rule.Name = ruleName;
+            rule.Description = description;
+            if (!string.IsNullOrEmpty(appName)) rule.ApplicationName = appName;
+            if (!string.IsNullOrEmpty(serviceName)) rule.serviceName = serviceName;
+            rule.Grouping = GlobalGroup;
+            rule.Protocol = protocol;
+            if (!string.IsNullOrEmpty(remotePorts)) rule.RemotePorts = remotePorts;
+            rule.Direction = NET_FW_RULE_DIR_OUT;
+            rule.Action = NET_FW_ACTION_ALLOW;
+            rule.Profiles = NET_FW_PROFILE2_ALL;
+            rule.Enabled = true;
+            rules.Add(rule);
         }
 
         private static void AddRule(dynamic rules, string prefix, string exePath, int action, string group, string description)

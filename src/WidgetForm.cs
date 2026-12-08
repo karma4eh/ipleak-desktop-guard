@@ -68,6 +68,9 @@ namespace IPLeakWidget
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
         private bool _isScanning = false;
+        private bool _pendingRescan = false;
+        private bool _isFastRecoveryRunning = false;
+        private bool _lastObservedTunnelUp = false;
         private bool _isHeartbeatRunning = false;
         private int _isSyncingFirewall = 0;
         private bool _allowExit = false;
@@ -330,24 +333,25 @@ namespace IPLeakWidget
             _tunnelWatchdogTimer.Tick += (s, e) => OnTunnelWatchdogTick();
             _tunnelWatchdogTimer.Start();
 
-            // 4-second recovery probe ONLY when globally locked
+            // 2.5-second fast recovery probe whenever locked OR emergency alert is active
             _recoveryProbeTimer = new System.Windows.Forms.Timer();
-            _recoveryProbeTimer.Interval = 4000;
-            _recoveryProbeTimer.Tick += (s, e) =>
+            _recoveryProbeTimer.Interval = 2500;
+            _recoveryProbeTimer.Tick += async (s, e) =>
             {
-                if (KillSwitchManager.IsLocked && !_manualPanicLock && !_isScanning)
+                if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock)
                 {
-                    TriggerScan();
+                    await TryFastUsaRecoveryAsync();
                 }
             };
             _recoveryProbeTimer.Start();
 
             _networkDebounceTimer = new System.Windows.Forms.Timer();
-            _networkDebounceTimer.Interval = 1200;
+            _networkDebounceTimer.Interval = 900;
             _networkDebounceTimer.Tick += (s, e) =>
             {
                 _networkDebounceTimer.Stop();
-                TriggerScan();
+                LeakScanner.FlushOsDnsCache();
+                TriggerScan(true);
             };
 
             _heartbeatTimer = new System.Windows.Forms.Timer();
@@ -503,21 +507,47 @@ namespace IPLeakWidget
             }
         }
 
-        private void OnTunnelWatchdogTick()
+        private async void OnTunnelWatchdogTick()
         {
+            // Check for hot-reload signal file so updates can restart the elevated widget cleanly
+            try
+            {
+                string reloadSignal = Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "IPLeakDesktopGuard",
+                    "reload.signal");
+                if (File.Exists(reloadSignal))
+                {
+                    File.Delete(reloadSignal);
+                    string targetExe = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "IPLeakWidget.exe");
+                    if (!File.Exists(targetExe)) targetExe = Application.ExecutablePath;
+                    Process.Start(new ProcessStartInfo
+                    {
+                        FileName = targetExe,
+                        Arguments = "--force-elevated",
+                        UseShellExecute = true
+                    });
+                    ExitApp();
+                    return;
+                }
+            }
+            catch { }
+
+            string tun;
+            bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
+            bool tunnelJustCameUp = tunUp && !_lastObservedTunnelUp;
+            _lastObservedTunnelUp = tunUp;
+
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
-                string tun;
-                bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
                 if (!tunUp)
                 {
                     _wasTunnelDownDuringLocalMode = true;
                 }
-                else if (_wasTunnelDownDuringLocalMode && _config.AutoRearmVpnModeOnTunnelConnect && !_isScanning)
+                else if ((_wasTunnelDownDuringLocalMode || tunnelJustCameUp) && _config.AutoRearmVpnModeOnTunnelConnect)
                 {
-                    // User was browsing without VPN, and just turned Proton VPN back ON!
-                    // Trigger a scan to check if it's USA and auto-rearm Full VPN mode!
-                    TriggerScan();
+                    LeakScanner.FlushOsDnsCache();
+                    TriggerScan(tunnelJustCameUp);
                 }
                 return;
             }
@@ -526,7 +556,7 @@ namespace IPLeakWidget
             {
                 if (Interlocked.CompareExchange(ref _isSyncingFirewall, 1, 0) == 0)
                 {
-                    System.Threading.Tasks.Task.Run(() =>
+                    var unused = System.Threading.Tasks.Task.Run(() =>
                     {
                         try { KillSwitchManager.SyncNewlyLaunchedProcesses(); }
                         finally { Interlocked.Exchange(ref _isSyncingFirewall, 0); }
@@ -534,20 +564,104 @@ namespace IPLeakWidget
                 }
             }
 
+            // Instant recovery check the exact second the VPN tunnel comes UP while in alert/lockdown!
+            if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock && tunUp)
+            {
+                if (tunnelJustCameUp)
+                {
+                    LeakScanner.FlushOsDnsCache();
+                }
+                await TryFastUsaRecoveryAsync();
+                return;
+            }
+
             if (!_config.KillSwitchEnabled) return;
 
             if (_config.RequireVpnTunnelAdapter && _hadVerifiedUsaSession && !KillSwitchManager.IsLocked)
             {
-                string tun;
-                if (!LeakScanner.IsLocalVpnTunnelActive(out tun))
+                if (!tunUp)
                 {
                     TripEmergencyLockdown(
                         "¡Caída repentina del túnel VPN (Proton) detectada! Todos los procesos fueron bloqueados al instante.",
                         "Túnel caído (Protegiendo IP real)",
                         "Esperando reconexión EE.UU.",
                         "Tráfico cortado antes de exponer tu ISP");
-                    TriggerScan();
+                    TriggerScan(true);
                 }
+            }
+        }
+
+        /// <summary>
+        /// Sub-second recovery check when VPN connects while locked/beeping:
+        /// flushes stale DNS cache, verifies tunnel + USA IPv4 (including direct 1.1.1.1 TLS fallback),
+        /// immediately stops the siren & lifts the block, then runs a full background audit.
+        /// </summary>
+        private async System.Threading.Tasks.Task TryFastUsaRecoveryAsync()
+        {
+            if (_isFastRecoveryRunning || _manualPanicLock) return;
+            if (_config.Mode != ProtectionMode.FullVpnKillSwitch) return;
+
+            string tunName;
+            bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tunName);
+            if (_config.RequireVpnTunnelAdapter && !tunUp)
+                return;
+
+            _isFastRecoveryRunning = true;
+            try
+            {
+                LeakScanner.FlushOsDnsCache();
+                IpDetails quick = await LeakScanner.QuickCheckIpv4Async();
+                if (!quick.Reachable) return;
+
+                bool usaOk = !_config.RequireUsaIp ||
+                             string.Equals(quick.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
+                if (!usaOk) return;
+
+                // Verified tunnel UP + USA IP! Unlock & silence immediately if AutoUnlockWhenSafeUsa is enabled
+                _hadVerifiedUsaSession = true;
+                _lastVerifiedSafeUsaIp = quick.Ip;
+                _lastKnownIpv4 = quick.Ip;
+                KillSwitchManager.ReleaseAntigravityOnlyLock();
+
+                if (_config.AutoUnlockWhenSafeUsa || !KillSwitchManager.IsLocked)
+                {
+                    EmergencySiren.StopSiren();
+                    KillSwitchManager.ReleaseLockdown();
+                    _isEmergencyAlertActive = false;
+                    if (_alertForm != null && _alertForm.Visible)
+                        _alertForm.DismissAlert();
+
+                    _report.Ipv4 = quick;
+                    _report.IsUsaCompliant = true;
+                    _report.Level = LeakLevel.Safe;
+                    _report.StatusTitle = "PROTEGIDO EN USA (ANTIGRAVITY LIBRE)";
+                    _report.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? ("Túnel " + tunName + " · ") : "") +
+                                             "Conexión EE.UU. verificada (" + quick.Ip + ")";
+                    _report.Timestamp = DateTime.Now;
+
+                    ApplyWindows11RoundedCorners(ColBorder);
+                    UpdateDesktopAnchorMode();
+                    UpdateTrayTooltip();
+                    ShowToast("✔ VPN USA activa (" + MaskIp(quick.Ip) + ") — Protegido");
+                    this.Invalidate();
+
+                    // Run full background DNS + STUN scan to populate all details on the widget
+                    TriggerScan(true);
+                }
+                else if (_alertForm != null && _alertForm.Visible)
+                {
+                    EmergencySiren.StopSiren();
+                    _alertForm.UpdateLiveStatus(
+                        quick.Ip,
+                        quick.CountryName + " [US]",
+                        quick.ProviderSummary,
+                        "✔ CONEXIÓN SEGURA EN USA — Haz clic en 'Desbloquear Todo'");
+                }
+            }
+            catch { }
+            finally
+            {
+                _isFastRecoveryRunning = false;
             }
         }
 
@@ -951,19 +1065,34 @@ namespace IPLeakWidget
             _contextMenu.Items.Add(miExit);
         }
 
-        public async void TriggerScan()
+        public void TriggerScan()
         {
-            if (_isScanning) return;
+            TriggerScan(false);
+        }
+
+        public async void TriggerScan(bool cancelInFlight)
+        {
+            if (_isScanning)
+            {
+                _pendingRescan = true;
+                if (cancelInFlight && _scanCts != null)
+                {
+                    try { _scanCts.Cancel(); } catch { }
+                }
+                return;
+            }
             _isScanning = true;
+            _pendingRescan = false;
 
             if (_scanCts != null)
             {
-                _scanCts.Cancel();
+                try { _scanCts.Cancel(); } catch { }
                 _scanCts.Dispose();
             }
             _scanCts = new CancellationTokenSource();
+            CancellationToken token = _scanCts.Token;
 
-            if (!KillSwitchManager.IsLocked)
+            if (!KillSwitchManager.IsLocked && !_isEmergencyAlertActive)
             {
                 _report.Level = LeakLevel.Checking;
                 _report.StatusTitle = _config.Mode == ProtectionMode.LocalIpBlockAntigravity
@@ -980,7 +1109,7 @@ namespace IPLeakWidget
                     enforceUsaVerdict,
                     msg =>
                     {
-                        if (this.IsHandleCreated && !this.IsDisposed && !KillSwitchManager.IsLocked)
+                        if (this.IsHandleCreated && !this.IsDisposed && !KillSwitchManager.IsLocked && !_isEmergencyAlertActive)
                         {
                             this.BeginInvoke((Action)(() =>
                             {
@@ -989,20 +1118,27 @@ namespace IPLeakWidget
                             }));
                         }
                     },
-                    _scanCts.Token);
+                    token);
 
-                string prevSafeIp = _lastVerifiedSafeUsaIp;
-                if (fresh.Ipv4.Reachable)
-                    _lastKnownIpv4 = fresh.Ipv4.Ip;
+                // Ignore stale result if a newer network transition cancelled this scan
+                if (!token.IsCancellationRequested)
+                {
+                    string prevSafeIp = _lastVerifiedSafeUsaIp;
+                    if (fresh.Ipv4.Reachable)
+                        _lastKnownIpv4 = fresh.Ipv4.Ip;
 
-                _report = fresh;
-                EvaluateModeAndSafety(fresh, prevSafeIp);
+                    _report = fresh;
+                    EvaluateModeAndSafety(fresh, prevSafeIp);
+                }
             }
             catch (Exception ex)
             {
-                _report.Level = LeakLevel.Offline;
-                _report.StatusTitle = KillSwitchManager.IsLocked ? "🔒 INTERNET BLOQUEADO" : "ERROR DE ESCANEO";
-                _report.StatusSubtitle = ex.Message;
+                if (!token.IsCancellationRequested)
+                {
+                    _report.Level = LeakLevel.Offline;
+                    _report.StatusTitle = KillSwitchManager.IsLocked ? "🔒 INTERNET BLOQUEADO" : "ERROR DE ESCANEO";
+                    _report.StatusSubtitle = ex.Message;
+                }
             }
             finally
             {
@@ -1013,6 +1149,12 @@ namespace IPLeakWidget
                     RecalculateWidgetSize();
                     this.Invalidate();
                     GC.Collect(1, GCCollectionMode.Optimized);
+
+                    if (_pendingRescan)
+                    {
+                        _pendingRescan = false;
+                        this.BeginInvoke((Action)(() => TriggerScan(false)));
+                    }
                 }
             }
         }
@@ -2278,16 +2420,68 @@ namespace IPLeakWidget
 
                 if (KillSwitchManager.IsAdministrator())
                 {
-                    ProcessStartInfo psi = new ProcessStartInfo
+                    string userId = System.Security.Principal.WindowsIdentity.GetCurrent().Name;
+                    string exeEsc = System.Security.SecurityElement.Escape(Application.ExecutablePath);
+                    string userEsc = System.Security.SecurityElement.Escape(userId);
+                    string workDirEsc = System.Security.SecurityElement.Escape(Path.GetDirectoryName(Application.ExecutablePath) ?? "");
+
+                    string xml =
+                        "<?xml version=\"1.0\" encoding=\"UTF-16\"?>\r\n" +
+                        "<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">\r\n" +
+                        "  <Triggers>\r\n" +
+                        "    <LogonTrigger>\r\n" +
+                        "      <Enabled>true</Enabled>\r\n" +
+                        "      <UserId>" + userEsc + "</UserId>\r\n" +
+                        "    </LogonTrigger>\r\n" +
+                        "  </Triggers>\r\n" +
+                        "  <Principals>\r\n" +
+                        "    <Principal id=\"Author\">\r\n" +
+                        "      <UserId>" + userEsc + "</UserId>\r\n" +
+                        "      <LogonType>InteractiveToken</LogonType>\r\n" +
+                        "      <RunLevel>HighestAvailable</RunLevel>\r\n" +
+                        "    </Principal>\r\n" +
+                        "  </Principals>\r\n" +
+                        "  <Settings>\r\n" +
+                        "    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>\r\n" +
+                        "    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>\r\n" +
+                        "    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>\r\n" +
+                        "    <AllowHardTerminate>true</AllowHardTerminate>\r\n" +
+                        "    <StartWhenAvailable>true</StartWhenAvailable>\r\n" +
+                        "    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>\r\n" +
+                        "    <AllowStartOnDemand>true</AllowStartOnDemand>\r\n" +
+                        "    <Enabled>true</Enabled>\r\n" +
+                        "    <Hidden>false</Hidden>\r\n" +
+                        "    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>\r\n" +
+                        "    <Priority>7</Priority>\r\n" +
+                        "  </Settings>\r\n" +
+                        "  <Actions Context=\"Author\">\r\n" +
+                        "    <Exec>\r\n" +
+                        "      <Command>" + exeEsc + "</Command>\r\n" +
+                        "      <Arguments>--from-task</Arguments>\r\n" +
+                        "      <WorkingDirectory>" + workDirEsc + "</WorkingDirectory>\r\n" +
+                        "    </Exec>\r\n" +
+                        "  </Actions>\r\n" +
+                        "</Task>";
+
+                    string xmlPath = Path.Combine(Path.GetTempPath(), "IPLeakDesktopGuard_Task.xml");
+                    File.WriteAllText(xmlPath, xml, System.Text.Encoding.Unicode);
+                    try
                     {
-                        FileName = "schtasks.exe",
-                        Arguments = "/Create /TN \"" + ScheduledTaskName + "\" /TR \"\\\"" + Application.ExecutablePath + "\\\" --from-task\" /SC ONLOGON /RL HIGHEST /F",
-                        CreateNoWindow = true,
-                        UseShellExecute = false
-                    };
-                    using (Process p = Process.Start(psi))
+                        ProcessStartInfo psi = new ProcessStartInfo
+                        {
+                            FileName = "schtasks.exe",
+                            Arguments = "/Create /TN \"" + ScheduledTaskName + "\" /XML \"" + xmlPath + "\" /F",
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        };
+                        using (Process p = Process.Start(psi))
+                        {
+                            if (p != null) p.WaitForExit(4000);
+                        }
+                    }
+                    finally
                     {
-                        if (p != null) p.WaitForExit(3000);
+                        try { File.Delete(xmlPath); } catch { }
                     }
                 }
             }

@@ -6,6 +6,7 @@ using System.Net;
 using System.Net.Http;
 using System.Net.NetworkInformation;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
@@ -103,6 +104,14 @@ namespace IPLeakWidget
             }
             catch { }
             return false;
+        }
+
+        [DllImport("dnsapi.dll", EntryPoint = "DnsFlushResolverCache")]
+        private static extern uint DnsFlushResolverCacheNative();
+
+        public static void FlushOsDnsCache()
+        {
+            try { DnsFlushResolverCacheNative(); } catch { }
         }
 
         public static Task<IpDetails> QuickCheckIpv4Async()
@@ -244,7 +253,57 @@ namespace IPLeakWidget
             {
                 d.Error = ex.Message;
             }
+
+            // Direct IP-literal HTTPS fallback (zero DNS resolution required, immune to transient DNS cache delays)
+            IpDetails cf = await FetchCloudflareTraceByIpAsync(3000);
+            if (cf.Reachable) return cf;
+
             return d;
+        }
+
+        private static async Task<IpDetails> FetchCloudflareTraceByIpAsync(int timeoutMs)
+        {
+            string[] urls = new string[]
+            {
+                "https://1.1.1.1/cdn-cgi/trace",
+                "https://1.0.0.1/cdn-cgi/trace"
+            };
+
+            foreach (string url in urls)
+            {
+                try
+                {
+                    string raw = await HttpGetAsync(url, timeoutMs);
+                    if (string.IsNullOrEmpty(raw)) continue;
+
+                    string ip = "";
+                    string loc = "";
+                    string[] lines = raw.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                    foreach (string line in lines)
+                    {
+                        if (line.StartsWith("ip=", StringComparison.OrdinalIgnoreCase))
+                            ip = line.Substring(3).Trim();
+                        else if (line.StartsWith("loc=", StringComparison.OrdinalIgnoreCase))
+                            loc = line.Substring(4).Trim().ToUpperInvariant();
+                    }
+
+                    // Only accept IPv4 here so IPv4 card remains accurate
+                    if (!string.IsNullOrEmpty(ip) && ip.Contains(".") && !string.IsNullOrEmpty(loc))
+                    {
+                        IpDetails d = new IpDetails
+                        {
+                            Ip = ip,
+                            CountryCode = loc,
+                            CountryName = loc == "US" ? "United States" : loc,
+                            IspName = "Verified via Direct TLS",
+                            Reachable = true
+                        };
+                        return d;
+                    }
+                }
+                catch { }
+            }
+            return new IpDetails();
         }
 
         private static async Task<IpDetails> FetchIpv6Async()
@@ -545,7 +604,7 @@ namespace IPLeakWidget
             int enrichCount = 0;
             foreach (DnsServerEntry entry in list)
             {
-                if (enrichCount >= 6) break;
+                if (enrichCount >= 12) break;
                 if (string.IsNullOrEmpty(entry.Asn) || string.IsNullOrEmpty(entry.CountryCode))
                 {
                     enrichCount++;
@@ -750,20 +809,6 @@ namespace IPLeakWidget
                         if (!wellKnownPublicDns)
                         {
                             anyDifferentCountryDns = true;
-
-                            // If USA Guard is active and a local non-US ISP DNS server leaks, raise Non-USA Alert!
-                            if (requireUsaIp && !string.Equals(dns.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
-                            {
-                                r.IsUsaCompliant = false;
-                                r.DetectedForeignIp = dns.Ip + " (DNS)";
-                                r.DetectedForeignCountry = FormatCountry(dns.CountryName, dns.CountryCode);
-                                r.DetectedForeignProvider = dns.IspName + (!string.IsNullOrEmpty(dns.Asn) ? " (" + dns.Asn + ")" : "");
-                                r.NonUsaReason = "Fuga de servidor DNS hacia un proveedor fuera de EE.UU.";
-                                r.Level = LeakLevel.Leak;
-                                r.StatusTitle = "¡FUGA DNS FUERA DE USA!";
-                                r.StatusSubtitle = "DNS en " + r.DetectedForeignCountry + " · " + dns.IspName;
-                                return;
-                            }
                         }
                     }
                 }

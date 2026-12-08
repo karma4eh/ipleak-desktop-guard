@@ -78,6 +78,25 @@ namespace IPLeakWidget
                 return;
             }
 
+            if (arg0 == "--test-suite" || arg0 == "--test-and-relaunch")
+            {
+                RunAutomatedVerificationSuite();
+                if (arg0 == "--test-and-relaunch")
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo
+                        {
+                            FileName = Application.ExecutablePath,
+                            Arguments = "--force-elevated",
+                            UseShellExecute = false
+                        });
+                    }
+                    catch { }
+                }
+                return;
+            }
+
             // Auto-elevate to Administrator so Windows Firewall Kill Switch has full authority to block all processes!
             if (!KillSwitchManager.IsAdministrator() &&
                 arg0 != "--no-elevate" &&
@@ -145,6 +164,16 @@ namespace IPLeakWidget
                     string prevFile = System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "IPLeakWidget.prev.exe");
                     if (System.IO.File.Exists(prevFile))
                         System.IO.File.Delete(prevFile);
+
+                    string testFlag = System.IO.Path.Combine(
+                        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                        "IPLeakDesktopGuard",
+                        "run_testsuite_once.flag");
+                    if (System.IO.File.Exists(testFlag))
+                    {
+                        try { System.IO.File.Delete(testFlag); } catch { }
+                        RunAutomatedVerificationSuite();
+                    }
                 }
                 catch { }
             }
@@ -173,6 +202,130 @@ namespace IPLeakWidget
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new WidgetForm());
+            }
+        }
+
+        private static void RunAutomatedVerificationSuite()
+        {
+            System.Text.StringBuilder log = new System.Text.StringBuilder();
+            string reportDir = System.IO.Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                "IPLeakDesktopGuard");
+            System.IO.Directory.CreateDirectory(reportDir);
+            string reportFile = System.IO.Path.Combine(reportDir, "test_suite_report.txt");
+
+            bool allPassed = true;
+            Action<string, bool, string> record = (name, ok, detail) =>
+            {
+                if (!ok) allPassed = false;
+                string line = (ok ? "[PASS] " : "[FAIL] ") + name + " -> " + detail;
+                log.AppendLine(line);
+                Console.WriteLine(line);
+            };
+
+            try
+            {
+                bool isAdmin = KillSwitchManager.IsAdministrator();
+                record("1. Privilegios Admin", isAdmin, "IsAdmin=" + isAdmin);
+
+                string tun;
+                bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
+                record("2. Detección Túnel VPN", tunUp, "Adapter=" + tun);
+
+                var agyBins = KillSwitchManager.GetAntigravityExecutables(true);
+                bool agyRunning = KillSwitchManager.IsAntigravityCurrentlyRunning();
+                record("3. Detección Antigravity IDE", agyBins.Count >= 2, "BinsFound=" + agyBins.Count + ", Running=" + agyRunning);
+
+                IpDetails baseIp = LeakScanner.QuickCheckIpv4Async().GetAwaiter().GetResult();
+                record("4. Chequeo Rápido IPv4 Base", baseIp.Reachable && baseIp.CountryCode == "US",
+                    baseIp.Ip + " [" + baseIp.CountryCode + "] " + baseIp.IspName);
+
+                if (isAdmin)
+                {
+                    try
+                    {
+                        bool locked = KillSwitchManager.EngageLockdownInternal("Automated Live Test", true);
+                        record("5. Activar Bloqueo Firewall", locked && KillSwitchManager.IsLocked,
+                            "BlockedApps=" + KillSwitchManager.BlockedAppsCount);
+
+                        // Test that a regular non-whitelisted system process (curl.exe) IS genuinely blocked!
+                        bool curlBlocked = ProbeCurlBlocked();
+                        record("6. Bloqueo Real de Otros Procesos (curl.exe)", curlBlocked,
+                            curlBlocked ? "curl.exe bloqueado correctamente (0 acceso)" : "ERROR: curl.exe logró salir");
+
+                        // CRITICAL TEST: While Firewall Lockdown IS ACTIVE, can IPLeakWidget resolve DNS and detect USA VPN?!
+                        LeakScanner.FlushOsDnsCache();
+                        Stopwatch sw = Stopwatch.StartNew();
+                        IpDetails recoveryQuick = LeakScanner.QuickCheckIpv4Async().GetAwaiter().GetResult();
+                        sw.Stop();
+                        bool fastRecoveryOk = recoveryQuick.Reachable &&
+                                              string.Equals(recoveryQuick.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
+                        record("7. Detección Rápida USA DURANTE Bloqueo Activo", fastRecoveryOk,
+                            "Tiempo=" + sw.ElapsedMilliseconds + "ms, IP=" + recoveryQuick.Ip + " [" + recoveryQuick.CountryCode + "]");
+
+                        ScanReport fullDuringLock = LeakScanner.RunFullScanAsync(true, null, CancellationToken.None).GetAwaiter().GetResult();
+                        bool fullSafeDuringLock = fullDuringLock.Ipv4.Reachable &&
+                                                  fullDuringLock.IsUsaCompliant &&
+                                                  fullDuringLock.Level != LeakLevel.Leak;
+                        record("8. Auditoría Completa (DNS+STUN) DURANTE Bloqueo", fullSafeDuringLock,
+                            fullDuringLock.StatusTitle + " | STUN=" + fullDuringLock.Stun.PublicUdpIp + " | DNS=" + fullDuringLock.DnsServers.Count);
+                    }
+                    finally
+                    {
+                        bool unlocked = KillSwitchManager.RestoreNetworkNow();
+                        record("9. Desbloqueo y Restauración Automática", unlocked && !KillSwitchManager.IsLocked,
+                            "IsLocked=" + KillSwitchManager.IsLocked);
+                    }
+
+                    bool curlRestored = !ProbeCurlBlocked();
+                    record("10. Verificación Internet Restaurado (curl.exe)", curlRestored,
+                        curlRestored ? "curl.exe volvió a tener internet normal" : "ERROR: curl.exe sigue sin acceso");
+                }
+
+                log.AppendLine("OVERALL=" + (allPassed ? "ALL_TESTS_PASSED" : "SOME_TESTS_FAILED"));
+                Console.WriteLine("OVERALL=" + (allPassed ? "ALL_TESTS_PASSED" : "SOME_TESTS_FAILED"));
+            }
+            catch (Exception ex)
+            {
+                KillSwitchManager.RestoreNetworkNow();
+                log.AppendLine("EXCEPTION=" + ex.ToString());
+                Console.WriteLine("EXCEPTION=" + ex.Message);
+            }
+            finally
+            {
+                System.IO.File.WriteAllText(reportFile, log.ToString(), System.Text.Encoding.UTF8);
+            }
+        }
+
+        private static bool ProbeCurlBlocked()
+        {
+            try
+            {
+                string curlPath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "curl.exe");
+                if (!System.IO.File.Exists(curlPath)) return true;
+
+                ProcessStartInfo psi = new ProcessStartInfo
+                {
+                    FileName = curlPath,
+                    Arguments = "-s -I -m 3 https://1.1.1.1",
+                    CreateNoWindow = true,
+                    UseShellExecute = false,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
+                };
+                using (Process p = Process.Start(psi))
+                {
+                    if (!p.WaitForExit(4000))
+                    {
+                        try { p.Kill(); } catch { }
+                        return true;
+                    }
+                    return p.ExitCode != 0;
+                }
+            }
+            catch
+            {
+                return true;
             }
         }
     }
