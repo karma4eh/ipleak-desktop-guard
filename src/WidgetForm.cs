@@ -22,8 +22,13 @@ namespace IPLeakWidget
         [DllImport("user32.dll")]
         private static extern IntPtr SendMessage(IntPtr hWnd, int Msg, int wParam, int lParam);
 
-        [DllImport("user32.dll", CharSet = CharSet.Auto)]
-        private static extern IntPtr FindWindow(string lpClassName, string lpWindowName);
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr", SetLastError = true)]
         private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
@@ -255,28 +260,43 @@ namespace IPLeakWidget
             if (!this.IsHandleCreated) return;
             try
             {
+                SetWindowOwner(this.Handle, IntPtr.Zero);
                 bool shouldForceTop = _config.TopMost || _isEmergencyAlertActive || KillSwitchManager.IsLocked;
                 if (shouldForceTop)
                 {
-                    SetWindowOwner(this.Handle, IntPtr.Zero);
                     this.TopMost = true;
                 }
                 else
                 {
+                    // Normal non-intrusive desktop mode: never float above the user's work windows!
                     this.TopMost = false;
-                    if (_config.AlwaysOnDesktop)
-                    {
-                        IntPtr progman = FindWindow("Progman", null);
-                        if (progman != IntPtr.Zero)
-                        {
-                            SetWindowOwner(this.Handle, progman);
-                        }
-                    }
-                    else
-                    {
-                        SetWindowOwner(this.Handle, IntPtr.Zero);
-                    }
                 }
+            }
+            catch { }
+        }
+
+        private void SendBehindWorkWindows()
+        {
+            if (!this.IsHandleCreated) return;
+            try
+            {
+                this.TopMost = false;
+                SetWindowPos(this.Handle, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+            catch { }
+        }
+
+        private void MinimizeToBackgroundTray()
+        {
+            SaveCurrentPosition();
+            this.Hide();
+            try
+            {
+                _trayIcon.ShowBalloonTip(
+                    2200,
+                    "IPLeak Guard sigue protegiéndote en 2º plano",
+                    "Haz clic en el ícono de escudo junto al reloj cuando quieras volver a ver el widget.",
+                    ToolTipIcon.Info);
             }
             catch { }
         }
@@ -938,9 +958,17 @@ namespace IPLeakWidget
             {
                 if (e.Button == MouseButtons.Left)
                 {
-                    this.Show();
-                    this.BringToFront();
-                    this.Activate();
+                    if (this.Visible)
+                    {
+                        this.Hide();
+                    }
+                    else
+                    {
+                        this.Show();
+                        UpdateDesktopAnchorMode();
+                        this.BringToFront();
+                        this.Activate();
+                    }
                 }
             };
             RebuildContextMenu();
@@ -949,6 +977,34 @@ namespace IPLeakWidget
         private void RebuildContextMenu()
         {
             _contextMenu.Items.Clear();
+
+            ToolStripMenuItem miToggleVis = new ToolStripMenuItem(
+                this.Visible ? "— Minimizar a segundo plano (Sigue protegiendo)" : "▣ Mostrar widget en pantalla");
+            miToggleVis.Font = new Font(_contextMenu.Font, FontStyle.Bold);
+            miToggleVis.Click += (s, e) =>
+            {
+                if (this.Visible)
+                {
+                    MinimizeToBackgroundTray();
+                }
+                else
+                {
+                    this.Show();
+                    UpdateDesktopAnchorMode();
+                    this.BringToFront();
+                    this.Activate();
+                }
+            };
+            _contextMenu.Items.Add(miToggleVis);
+
+            if (this.Visible && !_config.TopMost && !KillSwitchManager.IsLocked)
+            {
+                ToolStripMenuItem miSendBack = new ToolStripMenuItem("⬇ Enviar detrás de mis ventanas de trabajo");
+                miSendBack.Click += (s, e) => SendBehindWorkWindows();
+                _contextMenu.Items.Add(miSendBack);
+            }
+
+            _contextMenu.Items.Add(new ToolStripSeparator());
 
             bool isAdmin = KillSwitchManager.IsAdministrator();
             if (!isAdmin)
@@ -1415,7 +1471,11 @@ namespace IPLeakWidget
             _config.TopMost = !_config.TopMost;
             _config.Save();
             UpdateDesktopAnchorMode();
-            ShowToast(_config.TopMost ? "Flotando encima de ventanas" : "Anclado en el escritorio");
+            if (!_config.TopMost && !_isEmergencyAlertActive && !KillSwitchManager.IsLocked)
+            {
+                SendBehindWorkWindows();
+            }
+            ShowToast(_config.TopMost ? "📌 Fijado encima de ventanas" : "Detrás de tus ventanas de trabajo");
             this.Invalidate();
         }
 
@@ -1612,7 +1672,7 @@ namespace IPLeakWidget
                 g.DrawString("IPLEAK", titleFont, titleBrush, pad + S(13), y + S(1));
             }
 
-            Rectangle ksPill = new Rectangle(pad + S(58), y + S(1), S(104), S(17));
+            Rectangle ksPill = new Rectangle(pad + S(56), y + S(1), S(92), S(17));
             Color pillCol;
             string pillText;
             string pillTip;
@@ -1656,26 +1716,30 @@ namespace IPLeakWidget
                 Tooltip = pillTip
             });
 
-            string timeLabel = _isScanning ? "auditando..." : _report.Timestamp.ToString("HH:mm:ss");
-            using (Font timeFont = new Font("Segoe UI", 7.2f, FontStyle.Regular))
+            string timeLabel = _isScanning ? "audit..." : _report.Timestamp.ToString("HH:mm:ss");
+            using (Font timeFont = new Font("Segoe UI", 7.1f, FontStyle.Regular))
             using (SolidBrush timeBrush = new SolidBrush(ColTextSubtle))
             {
-                g.DrawString(timeLabel, timeFont, timeBrush, pad + S(167), y + S(2));
+                g.DrawString(timeLabel, timeFont, timeBrush, pad + S(152), y + S(2));
             }
 
-            int btnSize = S(22);
-            int gap = S(3);
+            int btnSize = S(20);
+            int gap = S(2);
             int bx = this.Width - pad - btnSize;
 
-            DrawHeaderButton(g, new Rectangle(bx, y - S(1), btnSize, btnSize), "btn_menu", "⚙", "Configuración de modos, Kill Switch y Sirena", false);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_minimize", "—", "Minimizar a 2º plano (sigue funcionando junto al reloj)", false);
             bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y - S(1), btnSize, btnSize), "btn_compact", _config.CompactMode ? "▾" : "▴", _config.CompactMode ? "Expandir panel" : "Modo compacto", _config.CompactMode);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_menu", "⚙", "Configuración de modos, Kill Switch y Sirena", false);
             bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y - S(1), btnSize, btnSize), "btn_panic", isLocked ? "🔓" : "🔒", isLocked ? "Desbloquear red manualmente" : "Bloquear todos los procesos AHORA (Pánico)", isLocked);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_compact", _config.CompactMode ? "▾" : "▴", _config.CompactMode ? "Expandir panel" : "Modo compacto", _config.CompactMode);
             bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y - S(1), btnSize, btnSize), "btn_privacy", "👁", _config.PrivacyMask ? "Mostrar IPs" : "Ocultar IPs", _config.PrivacyMask);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_pin", "📌", _config.TopMost ? "Fijado encima: ACTIVADO (Clic para dejar detrás de tus ventanas)" : "Detrás de tus ventanas: ACTIVADO (Clic para fijar encima)", _config.TopMost);
             bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y - S(1), btnSize, btnSize), "btn_refresh", "⟳", "Auditar conexión ahora", _isScanning);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_panic", isLocked ? "🔓" : "🔒", isLocked ? "Desbloquear red manualmente" : "Bloquear todos los procesos AHORA (Pánico)", isLocked);
+            bx -= (btnSize + gap);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_privacy", "👁", _config.PrivacyMask ? "Mostrar IPs" : "Ocultar IPs", _config.PrivacyMask);
+            bx -= (btnSize + gap);
+            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_refresh", "⟳", "Auditar conexión ahora", _isScanning);
         }
 
         private void DrawHeaderButton(Graphics g, Rectangle rect, string id, string glyph, string tooltip, bool active)
@@ -2329,6 +2393,12 @@ namespace IPLeakWidget
                     break;
                 case "btn_panic":
                     ToggleManualPanicLock();
+                    break;
+                case "btn_pin":
+                    ToggleTopMost();
+                    break;
+                case "btn_minimize":
+                    MinimizeToBackgroundTray();
                     break;
                 case "btn_privacy":
                     TogglePrivacyMask();
