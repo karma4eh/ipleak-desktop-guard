@@ -44,7 +44,14 @@ namespace IPLeakWidget
         /// </summary>
         public static bool IsLocalVpnTunnelActive(out string adapterName)
         {
+            long ignoredBytes;
+            return IsLocalVpnTunnelActive(out adapterName, out ignoredBytes);
+        }
+
+        public static bool IsLocalVpnTunnelActive(out string adapterName, out long bytesReceived)
+        {
             adapterName = "";
+            bytesReceived = 0;
             try
             {
                 NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
@@ -67,6 +74,7 @@ namespace IPLeakWidget
                     if (isVpn && HasValidIpv4Address(nic))
                     {
                         adapterName = nic.Name;
+                        try { bytesReceived = nic.GetIPStatistics().BytesReceived; } catch { bytesReceived = 0; }
                         return true;
                     }
                 }
