@@ -55,12 +55,34 @@ namespace IPLeakWidget
                 return;
             }
 
+            if (arg0 == "--export-screenshots")
+            {
+                try { SetProcessDPIAware(); } catch { }
+                string outDir = (args != null && args.Length > 1)
+                    ? args[1]
+                    : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "assets");
+                ScreenshotExporter.ExportAll(outDir);
+                Console.WriteLine("EXPORTED_SCREENSHOTS=" + outDir);
+                return;
+            }
+
             if (arg0 == "--install-desktop")
             {
                 WidgetForm.EnsureStartupEnabled();
                 WidgetForm.CreateDesktopShortcutStatic(Application.ExecutablePath);
                 Console.WriteLine("STARTUP_ENABLED=" + WidgetForm.IsStartupEnabled());
                 Console.WriteLine("IS_ADMIN=" + KillSwitchManager.IsAdministrator());
+                return;
+            }
+
+            if (arg0 == "--export-screenshots")
+            {
+                try { SetProcessDPIAware(); } catch { }
+                string outDir = (args != null && args.Length > 1)
+                    ? args[1]
+                    : System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..\\assets");
+                ScreenshotExporter.ExportAll(outDir);
+                Console.WriteLine("EXPORTED_SCREENSHOTS=" + System.IO.Path.GetFullPath(outDir));
                 return;
             }
 

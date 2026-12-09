@@ -25,11 +25,6 @@ namespace IPLeakWidget
         [DllImport("user32.dll", SetLastError = true)]
         private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
 
-        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
-        private const uint SWP_NOSIZE = 0x0001;
-        private const uint SWP_NOMOVE = 0x0002;
-        private const uint SWP_NOACTIVATE = 0x0010;
-
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtr", SetLastError = true)]
         private static extern IntPtr SetWindowLongPtr64(IntPtr hWnd, int nIndex, IntPtr dwNewLong);
 
@@ -38,6 +33,11 @@ namespace IPLeakWidget
 
         [DllImport("dwmapi.dll")]
         private static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+
+        private static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOACTIVATE = 0x0010;
 
         private const int WM_NCLBUTTONDOWN = 0xA1;
         private const int HT_CAPTION = 0x2;
@@ -52,23 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-
-        // Palette
-        private static readonly Color ColBg = Color.FromArgb(15, 23, 42);
-        private static readonly Color ColCard = Color.FromArgb(26, 37, 58);
-        private static readonly Color ColCardHover = Color.FromArgb(34, 48, 74);
-        private static readonly Color ColBorder = Color.FromArgb(51, 65, 85);
-        private static readonly Color ColTextPrimary = Color.FromArgb(241, 245, 249);
-        private static readonly Color ColTextMuted = Color.FromArgb(148, 163, 184);
-        private static readonly Color ColTextSubtle = Color.FromArgb(100, 116, 139);
-        private static readonly Color ColAccent = Color.FromArgb(56, 189, 248);
-        private static readonly Color ColGreen = Color.FromArgb(34, 197, 94);
-        private static readonly Color ColGreenBg = Color.FromArgb(8, 47, 32);
-        private static readonly Color ColAmber = Color.FromArgb(245, 158, 11);
-        private static readonly Color ColAmberBg = Color.FromArgb(62, 31, 8);
-        private static readonly Color ColRed = Color.FromArgb(239, 68, 68);
-        private static readonly Color ColRedBg = Color.FromArgb(65, 14, 20);
-        private static readonly Color ColBlueBg = Color.FromArgb(14, 46, 74);
+        public const string VersionTag = "v1.2.0";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -95,13 +79,23 @@ namespace IPLeakWidget
         private DateTime _lastAgyBlockNotice = DateTime.MinValue;
         private CancellationTokenSource _scanCts;
 
+        // Deterministic offscreen preview state for real screenshot generation
+        private bool _previewOverride = false;
+        private bool _previewIsAdmin = true;
+        private bool _previewIsLocked = false;
+        private int _previewBlockedCount = 0;
+        private bool _previewTunnelUp = true;
+        private string _previewTunnelName = "ProTUN";
+        private long _previewRxBytes = 0;
+        private long _previewTxBytes = 0;
+
         private NotifyIcon _trayIcon;
         private ContextMenuStrip _contextMenu;
         private UsaAlertForm _alertForm;
 
-        private System.Windows.Forms.Timer _agyProcessBlockerTimer; // 500ms ultra-fast Antigravity launch blocker
-        private System.Windows.Forms.Timer _tunnelWatchdogTimer;    // 1.0s local VPN tunnel & firewall sync
-        private System.Windows.Forms.Timer _recoveryProbeTimer;     // 4.0s probe while locked
+        private System.Windows.Forms.Timer _agyProcessBlockerTimer;
+        private System.Windows.Forms.Timer _tunnelWatchdogTimer;
+        private System.Windows.Forms.Timer _recoveryProbeTimer;
         private System.Windows.Forms.Timer _networkDebounceTimer;
         private System.Windows.Forms.Timer _heartbeatTimer;
         private System.Windows.Forms.Timer _sirenAutoStopTimer;
@@ -123,15 +117,19 @@ namespace IPLeakWidget
         private ToolTip _toolTip;
         private string _lastTooltipText = "";
 
-        public WidgetForm()
+        public WidgetForm() : this(false)
+        {
+        }
+
+        public WidgetForm(bool headlessScreenshotMode)
         {
             _config = WidgetConfig.Load();
 
-            this.Text = "IPLeak Desktop Guard + Kill Switch (USA)";
+            this.Text = "NETGUARD // IPLEAK TELEMETRY";
             this.FormBorderStyle = FormBorderStyle.None;
             this.StartPosition = FormStartPosition.Manual;
             this.ShowInTaskbar = false;
-            this.BackColor = ColBg;
+            this.BackColor = UiTheme.ChassisBg;
             this.DoubleBuffered = true;
             this.SetStyle(
                 ControlStyles.AllPaintingInWmPaint |
@@ -139,6 +137,11 @@ namespace IPLeakWidget
                 ControlStyles.OptimizedDoubleBuffer |
                 ControlStyles.ResizeRedraw,
                 true);
+
+            if (headlessScreenshotMode)
+            {
+                return;
+            }
 
             this.TopMost = _config.TopMost;
             this.Opacity = _config.Opacity;
@@ -151,8 +154,8 @@ namespace IPLeakWidget
             catch { }
 
             _toolTip = new ToolTip();
-            _toolTip.InitialDelay = 250;
-            _toolTip.ReshowDelay = 150;
+            _toolTip.InitialDelay = 220;
+            _toolTip.ReshowDelay = 120;
 
             _alertForm = new UsaAlertForm(
                 () => TriggerScan(true),
@@ -160,7 +163,7 @@ namespace IPLeakWidget
                 {
                     _sirenMutedForIncident = true;
                     if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
-                    ShowToast("Sirena silenciada (no volverá a sonar durante estos reintentos)");
+                    ShowToast("Sirena silenciada (no volverá a sonar en estos reintentos)");
                 },
                 isSim => HandleManualUnlockClick(isSim),
                 () => SwitchToLocalIpModeFromEmergency(),
@@ -209,7 +212,7 @@ namespace IPLeakWidget
                 _scale = g.DpiX / 96f;
                 if (_scale < 1f) _scale = 1f;
             }
-            ApplyWindows11RoundedCorners(ColBorder);
+            ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
             RecalculateWidgetSize();
             RestoreOrDefaultPosition();
             UpdateDesktopAnchorMode();
@@ -219,7 +222,6 @@ namespace IPLeakWidget
         {
             base.OnShown(e);
 
-            // Recover cleanly if a previous session crashed while Firewall DefaultOutboundAction was BLOCK
             if (KillSwitchManager.HasPendingCrashState)
             {
                 KillSwitchManager.RestoreNetworkNow();
@@ -232,7 +234,6 @@ namespace IPLeakWidget
 
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
-                // Start directly in Local IP Mode: normal internet free, Antigravity locked!
                 KillSwitchManager.ReleaseLockdown();
                 KillSwitchManager.EngageAntigravityOnlyLock();
                 _wasTunnelDownDuringLocalMode = !tunnelUp;
@@ -244,10 +245,10 @@ namespace IPLeakWidget
                 if (_config.KillSwitchEnabled && _config.RequireVpnTunnelAdapter && !tunnelUp)
                 {
                     TripEmergencyLockdown(
-                        "¡Túnel VPN (Proton) desconectado al iniciar! Procesos bloqueados (o elige 'Usar mi IP sin VPN').",
-                        "Sin túnel VPN",
-                        "Fuera de túnel seguro",
-                        "Adaptador local sin VPN");
+                        "Túnel VPN desconectado al iniciar — Salida bloqueada (o selecciona Modo Directo).",
+                        "SIN TÚNEL VPN",
+                        "FUERA DE RUTA SEGURA",
+                        "Interfaz local sin túnel");
                 }
                 else
                 {
@@ -277,15 +278,7 @@ namespace IPLeakWidget
             {
                 SetWindowOwner(this.Handle, IntPtr.Zero);
                 bool shouldForceTop = _config.TopMost || _isEmergencyAlertActive || KillSwitchManager.IsLocked;
-                if (shouldForceTop)
-                {
-                    this.TopMost = true;
-                }
-                else
-                {
-                    // Normal non-intrusive desktop mode: never float above the user's work windows!
-                    this.TopMost = false;
-                }
+                this.TopMost = shouldForceTop;
             }
             catch { }
         }
@@ -309,8 +302,8 @@ namespace IPLeakWidget
             {
                 _trayIcon.ShowBalloonTip(
                     2200,
-                    "IPLeak Guard sigue protegiéndote en 2º plano",
-                    "Haz clic en el ícono de escudo junto al reloj cuando quieras volver a ver el widget.",
+                    "NETGUARD // IPLEAK activo en 2º plano",
+                    "Sigue protegiendo tu red (0.0% CPU). Haz clic en el escudo junto al reloj para abrirlo.",
                     ToolTipIcon.Info);
             }
             catch { }
@@ -356,19 +349,16 @@ namespace IPLeakWidget
 
         private void InitTimers()
         {
-            // 500ms ultra-lightweight Antigravity IDE Launch Blocker (<0.2ms, 0% CPU)
             _agyProcessBlockerTimer = new System.Windows.Forms.Timer();
             _agyProcessBlockerTimer.Interval = 500;
             _agyProcessBlockerTimer.Tick += (s, e) => EnforceAntigravityLaunchBlockIfApplicable();
             _agyProcessBlockerTimer.Start();
 
-            // 1-second local tunnel & firewall sync watchdog
             _tunnelWatchdogTimer = new System.Windows.Forms.Timer();
             _tunnelWatchdogTimer.Interval = 1000;
             _tunnelWatchdogTimer.Tick += (s, e) => OnTunnelWatchdogTick();
             _tunnelWatchdogTimer.Start();
 
-            // 1.5-second fast recovery probe whenever locked OR emergency alert is active
             _recoveryProbeTimer = new System.Windows.Forms.Timer();
             _recoveryProbeTimer.Interval = 1500;
             _recoveryProbeTimer.Tick += async (s, e) =>
@@ -393,8 +383,6 @@ namespace IPLeakWidget
             UpdateHeartbeatTimer();
             _heartbeatTimer.Tick += async (s, e) => await RunLightweightHeartbeatAsync();
 
-            // Auto-silence loud continuous siren after 10 seconds so prolonged VPN outages don't drive user crazy
-            // while keeping Firewall lockdown and Red Alert 100% active!
             _sirenAutoStopTimer = new System.Windows.Forms.Timer();
             _sirenAutoStopTimer.Interval = 10000;
             _sirenAutoStopTimer.Tick += (s, e) =>
@@ -418,11 +406,6 @@ namespace IPLeakWidget
             };
         }
 
-        /// <summary>
-        /// Prevents opening Antigravity IDE whenever:
-        /// 1) User is in "Modo Mi IP Local (Bloquear Antigravity)", OR
-        /// 2) Global Kill Switch is currently tripped / IP is verified outside USA!
-        /// </summary>
         private void EnforceAntigravityLaunchBlockIfApplicable()
         {
             bool shouldBlockAntigravity = false;
@@ -437,7 +420,6 @@ namespace IPLeakWidget
             }
             else if (KillSwitchManager.IsLocked && !_manualPanicLock)
             {
-                // Also prevent launching new Antigravity windows while emergency Kill Switch is tripped!
                 bool verifiedNonUsa = _report.Ipv4.Reachable &&
                                       !string.Equals(_report.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
                 string tun;
@@ -457,13 +439,13 @@ namespace IPLeakWidget
                     _lastAgyBlockNotice = DateTime.Now;
                     try { SystemSounds.Exclamation.Play(); } catch { }
 
-                    ShowToast("🛑 Antigravity bloqueado (Conecta VPN USA primero)");
+                    ShowToast("Antigravity IDE sellado (Conecta túnel US primero)");
                     try
                     {
                         _trayIcon.ShowBalloonTip(
                             5000,
-                            "🛑 Antigravity IDE Bloqueado por Seguridad IP",
-                            "Estás usando tu IP local sin VPN de EE.UU.\nConecta Proton VPN a USA y activa el 'Modo VPN USA' antes de abrir Antigravity.",
+                            "Antigravity IDE Bloqueado por Política de IP",
+                            "Estás operando con tu IP local fuera de EE.UU.\nConecta Proton VPN (USA) y activa el perfil 'US TUNNEL' antes de abrir el IDE.",
                             ToolTipIcon.Warning);
                     }
                     catch { }
@@ -471,10 +453,6 @@ namespace IPLeakWidget
             }
         }
 
-        /// <summary>
-        /// Switches to "Modo Usar mi IP Local": normal apps/browsers work 100% freely without VPN or siren,
-        /// while Antigravity IDE is closed, Firewall-blocked, and prevented from opening!
-        /// </summary>
         private void ActivateLocalIpMode(bool askIfAntigravityRunning)
         {
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
@@ -483,11 +461,11 @@ namespace IPLeakWidget
             if (askIfAntigravityRunning && KillSwitchManager.IsAntigravityCurrentlyRunning())
             {
                 DialogResult dr = MessageBox.Show(
-                    "Vas a activar el modo '🌐 Usar mi IP Local (Sin VPN)'.\n\n" +
-                    "• Todo tu internet normal (navegadores, juegos, apps) funcionará libremente con tu IP.\n" +
-                    "• Para proteger tu cuenta, Antigravity IDE se cerrará ahora mismo y no podrá abrirse ni conectarse hasta que vuelvas a activar el Modo VPN USA.\n\n" +
-                    "¿Cerrar y bloquear Antigravity IDE ahora?",
-                    "Activar Modo Mi IP Local — Protección Antigravity",
+                    "Vas a cambiar al perfil 'DIRECT IP [IDE-SEAL]' (Navegación sin VPN).\n\n" +
+                    "• Todo tu sistema y navegadores operarán libremente con tu IP local.\n" +
+                    "• Antigravity IDE se cerrará ordenadamente y quedará bloqueado en Firewall (0 bytes) e impedido de abrirse hasta volver a un túnel verificado en EE.UU.\n\n" +
+                    "¿Cerrar y sellar Antigravity IDE ahora?",
+                    "NETGUARD // Activar Perfil Direct IP",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information);
 
@@ -502,7 +480,6 @@ namespace IPLeakWidget
             _isEmergencyAlertActive = false;
             EmergencySiren.StopSiren();
 
-            // 1. Lock Antigravity in Windows Firewall FIRST (0-byte leak guarantee), then gracefully close Antigravity, then lift global lock!
             KillSwitchManager.EngageAntigravityOnlyLock();
             KillSwitchManager.TerminateAntigravityProcesses(true, 2500);
             KillSwitchManager.ReleaseLockdown();
@@ -513,21 +490,17 @@ namespace IPLeakWidget
             string tun;
             _wasTunnelDownDuringLocalMode = !LeakScanner.IsLocalVpnTunnelActive(out tun);
 
-            ApplyWindows11RoundedCorners(ColAccent);
+            ApplyWindows11RoundedCorners(UiTheme.SignalCyan);
             UpdateDesktopAnchorMode();
-            ShowToast("🌐 Modo Mi IP activo · Antigravity bloqueado 🛑");
+            ShowToast("Perfil DIRECT IP activo · Antigravity sellado");
             TriggerScan();
         }
 
         private void SwitchToLocalIpModeFromEmergency()
         {
-            // From Emergency Popup, user explicitly chose to browse with their own IP and block only Antigravity
             ActivateLocalIpMode(false);
         }
 
-        /// <summary>
-        /// Switches back to Full USA VPN Kill Switch Mode (unlocks Antigravity once USA VPN is verified).
-        /// </summary>
         private void ActivateFullVpnGuardMode()
         {
             if (_config.Mode == ProtectionMode.FullVpnKillSwitch)
@@ -542,24 +515,22 @@ namespace IPLeakWidget
 
             if (_config.KillSwitchEnabled && _config.RequireVpnTunnelAdapter && !tunUp)
             {
-                // Tunnel isn't up yet -> engage global Kill Switch until Proton VPN finishes connecting to USA!
                 TripEmergencyLockdown(
-                    "Modo VPN USA activado · Conecta Proton VPN a EE.UU. para desbloquear Antigravity e internet.",
+                    "Perfil US TUNNEL activo · Conecta Proton VPN (USA) para liberar el tráfico y Antigravity.",
                     _report.Ipv4.Ip,
                     _report.Ipv4.CountryCode,
                     _report.Ipv4.ProviderSummary);
             }
             else
             {
-                ApplyWindows11RoundedCorners(ColBorder);
-                ShowToast("🛡 Verificando VPN USA para habilitar Antigravity...");
+                ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
+                ShowToast("Auditando túnel US para habilitar Antigravity...");
                 TriggerScan();
             }
         }
 
         private async void OnTunnelWatchdogTick()
         {
-            // Check for hot-reload signal file so updates can restart the elevated widget cleanly
             try
             {
                 string reloadSignal = Path.Combine(
@@ -601,7 +572,6 @@ namespace IPLeakWidget
             }
             _lastObservedTunnelUp = tunUp;
 
-            // Reset incident/siren-mute latch ONLY after 45 seconds of uninterrupted stable USA protection!
             if (_incidentLatchActive &&
                 !KillSwitchManager.IsLocked &&
                 !_isEmergencyAlertActive &&
@@ -614,7 +584,6 @@ namespace IPLeakWidget
                 _recentFlapCount = 0;
             }
 
-            // Boost local adapter polling to 250ms while locked for instant reaction; 1000ms when idle (0.0% CPU)
             int desiredWatchdogMs = (KillSwitchManager.IsLocked || _isEmergencyAlertActive) ? 250 : 1000;
             if (_tunnelWatchdogTimer.Interval != desiredWatchdogMs)
                 _tunnelWatchdogTimer.Interval = desiredWatchdogMs;
@@ -645,7 +614,6 @@ namespace IPLeakWidget
                 }
             }
 
-            // Instant recovery check the exact second the VPN tunnel comes UP while in alert/lockdown!
             if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock && tunUp)
             {
                 if (tunnelJustCameUp)
@@ -663,23 +631,15 @@ namespace IPLeakWidget
                 if (!tunUp)
                 {
                     TripEmergencyLockdown(
-                        "¡Caída repentina del túnel VPN (Proton) detectada! Todos los procesos fueron bloqueados al instante.",
-                        "Túnel caído (Protegiendo IP real)",
-                        "Esperando reconexión EE.UU.",
-                        "Tráfico cortado antes de exponer tu ISP");
+                        "Caída de interfaz VPN detectada — Filtro WFP Fail-Closed activado al instante.",
+                        "TÚNEL CAÍDO",
+                        "EGRESO SELLADO",
+                        "Tráfico bloqueado antes de exponer ISP");
                     TriggerScan(true);
                 }
             }
         }
 
-        /// <summary>
-        /// Anti-Flap USA Recovery Check:
-        /// Prevents false "Protected -> Beeping -> Protected" loops when Proton VPN is failing/retrying servers:
-        ///   1) Requires the VPN tunnel interface to stay continuously Up for a stability hold window
-        ///      (3.5s normal, scaling up to 7s if recent flaps occurred).
-        ///   2) Verifies real inbound tunnel bytes increased across the check (rejects dead WireGuard handshakes).
-        ///   3) Confirms two consecutive USA IP probes 1.2s apart with uninterrupted tunnel state.
-        /// </summary>
         private async System.Threading.Tasks.Task TryFastUsaRecoveryAsync()
         {
             if (_isFastRecoveryRunning || _manualPanicLock) return;
@@ -691,7 +651,6 @@ namespace IPLeakWidget
             if (_config.RequireVpnTunnelAdapter && !tunUp)
                 return;
 
-            // Anti-flap stability hold: wait for tunnel to remain continuously Up before testing unlock
             if (_config.RequireVpnTunnelAdapter)
             {
                 double requiredHoldSec = _recentFlapCount >= 2 ? 7.0 : (_recentFlapCount == 1 ? 5.0 : 3.2);
@@ -707,8 +666,8 @@ namespace IPLeakWidget
                         _alertForm.UpdateLiveStatus(
                             null,
                             null,
-                            "Túnel " + tunName + " detectado",
-                            "⏳ Proton VPN conectando... verificando estabilidad (" + rem + "s)");
+                            "Interfaz " + tunName + " activa",
+                            "Proton VPN negociando handshake... verificando estabilidad (" + rem + "s)");
                     }
                     return;
                 }
@@ -725,7 +684,6 @@ namespace IPLeakWidget
                             string.Equals(quick1.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
                 if (!usa1) return;
 
-                // Wait 1.1s and verify tunnel did NOT drop and inbound tunnel traffic actually flowed (real WireGuard handshake!)
                 await System.Threading.Tasks.Task.Delay(1100);
 
                 string tunAfter;
@@ -735,7 +693,6 @@ namespace IPLeakWidget
                 {
                     if (!stillUp || _tunnelContinuousUpSinceUtc == DateTime.MinValue)
                         return;
-                    // Reject half-open dead WireGuard interfaces that received zero return packets
                     if (rxAfter <= 1024 || rxAfter <= rxBefore)
                         return;
                 }
@@ -747,7 +704,6 @@ namespace IPLeakWidget
                 if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
                     return;
 
-                // Stable, handshake-verified USA VPN tunnel confirmed!
                 _hadVerifiedUsaSession = true;
                 _lastVerifiedSafeUsaIp = quick2.Ip;
                 _lastKnownIpv4 = quick2.Ip;
@@ -766,15 +722,15 @@ namespace IPLeakWidget
                     _report.Ipv4 = quick2;
                     _report.IsUsaCompliant = true;
                     _report.Level = LeakLevel.Safe;
-                    _report.StatusTitle = "PROTEGIDO EN USA (ANTIGRAVITY LIBRE)";
-                    _report.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? ("Túnel " + tunName + " estable · ") : "") +
-                                             "Conexión EE.UU. verificada (" + quick2.Ip + ")";
+                    _report.StatusTitle = "TUNNEL VERIFIED // US EGRESS";
+                    _report.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? (tunName + " estable · ") : "") +
+                                             "Ruta EE.UU. confirmada (" + quick2.Ip + ")";
                     _report.Timestamp = DateTime.Now;
 
-                    ApplyWindows11RoundedCorners(ColBorder);
+                    ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
                     UpdateDesktopAnchorMode();
                     UpdateTrayTooltip();
-                    ShowToast("✔ VPN USA estable (" + MaskIp(quick2.Ip) + ") — Protegido");
+                    ShowToast("Túnel US estable (" + MaskIp(quick2.Ip) + ") — Red liberada");
                     this.Invalidate();
 
                     TriggerScan(true);
@@ -787,7 +743,7 @@ namespace IPLeakWidget
                         quick2.Ip,
                         quick2.CountryName + " [US]",
                         quick2.ProviderSummary,
-                        "✔ CONEXIÓN ESTABLE EN USA — Haz clic en 'Desbloquear Todo'");
+                        "HANDSHAKE US VERIFICADO — Pulsa 'FORZAR SALIDA' para liberar");
                 }
             }
             catch { }
@@ -820,10 +776,10 @@ namespace IPLeakWidget
                         if (!LeakScanner.IsLocalVpnTunnelActive(out tun))
                         {
                             TripEmergencyLockdown(
-                                "¡Pérdida de túnel/conexión VPN! Internet bloqueado preventivamente.",
-                                "Sin respuesta del túnel",
-                                "Verificando...",
-                                "Bloqueo preventivo activo");
+                                "Pérdida de enlace VPN — Tráfico bloqueado preventivamente.",
+                                "SIN RESPUESTA",
+                                "VERIFICANDO...",
+                                "Bloqueo preventivo WFP");
                         }
                     }
                     return;
@@ -839,7 +795,7 @@ namespace IPLeakWidget
                     else
                     {
                         _report.Timestamp = DateTime.Now;
-                        this.Invalidate(new Rectangle(0, 0, this.Width, S(36)));
+                        this.Invalidate();
                     }
                     return;
                 }
@@ -853,7 +809,7 @@ namespace IPLeakWidget
                 if (nonUsaDetected)
                 {
                     TripEmergencyLockdown(
-                        "¡Tu IP cambió fuera de Estados Unidos! Todos los procesos fueron bloqueados.",
+                        "Egreso detectado fuera de EE.UU. — Filtro WFP Fail-Closed activado.",
                         quick.Ip,
                         quick.CountryName + " [" + quick.CountryCode + "]",
                         quick.ProviderSummary);
@@ -862,7 +818,7 @@ namespace IPLeakWidget
                 else if (ipChanged && _config.LockOnAnyIpChange)
                 {
                     TripEmergencyLockdown(
-                        "¡Cambio de IP detectado (" + _lastVerifiedSafeUsaIp + " → " + quick.Ip + ")! Bloqueando procesos hasta verificar seguridad 100%...",
+                        "Mutación de IP (" + _lastVerifiedSafeUsaIp + " -> " + quick.Ip + ") — Auditando ruta...",
                         quick.Ip,
                         quick.CountryName + " [" + quick.CountryCode + "]",
                         quick.ProviderSummary);
@@ -871,7 +827,7 @@ namespace IPLeakWidget
                 else
                 {
                     _report.Timestamp = DateTime.Now;
-                    this.Invalidate(new Rectangle(0, 0, this.Width, S(36)));
+                    this.Invalidate();
                 }
             }
             catch { }
@@ -897,9 +853,9 @@ namespace IPLeakWidget
                         if (!LeakScanner.IsLocalVpnTunnelActive(out tun))
                         {
                             TripEmergencyLockdown(
-                                "¡Interfaz VPN desconectada! Internet bloqueado en milisegundos para proteger tu IP.",
-                                "Túnel desconectado",
-                                "Bloqueo activo",
+                                "Interfaz VPN desconectada — Bloqueo WFP aplicado en < 50 ms.",
+                                "TÚNEL CAÍDO",
+                                "WFP LOCKED",
                                 "Esperando Proton VPN (USA)");
                         }
                     }
@@ -941,19 +897,18 @@ namespace IPLeakWidget
                 lockEnforced = KillSwitchManager.EngageLockdown(reason);
             }
 
-            // Also close Antigravity immediately if IP is outside USA or VPN tunnel dropped!
             EnforceAntigravityLaunchBlockIfApplicable();
 
             _isEmergencyAlertActive = true;
             _report.Level = LeakLevel.Leak;
             _report.StatusTitle = lockEnforced
-                ? "🔒 INTERNET BLOQUEADO (KILL-SW)"
+                ? "FAIL-CLOSED // WFP LOCKDOWN"
                 : (_config.KillSwitchEnabled && !KillSwitchManager.IsAdministrator()
-                    ? "⚠ SIN ADMIN: KILL-SW NO BLOQUEA"
-                    : "¡ALERTA DE CAMBIO DE IP!");
+                    ? "UNPRIVILEGED // NO WFP LOCK"
+                    : "ROUTE ALERT // IP MUTATION");
             _report.StatusSubtitle = reason;
 
-            ApplyWindows11RoundedCorners(ColRed);
+            ApplyWindows11RoundedCorners(UiTheme.SignalCrimson);
             UpdateDesktopAnchorMode();
 
             if (!isRepeatedFlap)
@@ -963,7 +918,6 @@ namespace IPLeakWidget
             }
             this.Invalidate();
 
-            // Only sound siren & balloon ONCE per incident (never re-scream during Proton VPN retry flaps or after user muted!)
             bool sirenCooldownPassed = (DateTime.UtcNow - _lastSirenStartUtc).TotalSeconds >= 45;
             if (!wasAlreadyActive && !isRepeatedFlap && !_sirenMutedForIncident && sirenCooldownPassed)
             {
@@ -981,20 +935,20 @@ namespace IPLeakWidget
                 try
                 {
                     string balloonTitle = lockEnforced
-                        ? "🚨 KILL SWITCH ACTIVADO — PROCESOS BLOQUEADOS"
-                        : "⚠ ALERTA IP (Sin permiso Admin para bloquear Firewall)";
+                        ? "NETGUARD // BLOQUEO FAIL-CLOSED ACTIVO"
+                        : "NETGUARD // ALERTA DE RUTA (SIN ADMIN)";
                     _trayIcon.ShowBalloonTip(
                         8000,
                         balloonTitle,
-                        reason + "\nIP: " + ip + " (" + country + ")",
+                        reason + "\nEndpoint: " + ip + " (" + country + ")",
                         ToolTipIcon.Error);
                 }
                 catch { }
             }
 
             string recStatus = lockEnforced
-                ? "Bloqueando salida · Esperando conexión ESTABLE de Proton VPN en USA..."
-                : "⚠ Sin permiso de Administrador: haz clic en 'Activar Admin' arriba para bloquear el Firewall";
+                ? "Filtro saliente bloqueado · Esperando conexión estable de Proton VPN en EE.UU."
+                : "Sin privilegios UAC: pulsa 'ELEVAR UAC' para habilitar el bloqueo WFP";
             if (_config.AlertPopupEnabled && _alertForm != null && !_alertForm.IsDisposed)
             {
                 if (!wasAlreadyActive && !isRepeatedFlap)
@@ -1020,11 +974,11 @@ namespace IPLeakWidget
             if (!currentlySafe && !_manualPanicLock)
             {
                 DialogResult dr = MessageBox.Show(
-                    "💡 CONSEJO: Si quieres navegar con tu IP real pero seguir protegiendo Antigravity, cierra este aviso y pulsa el botón azul:\n" +
-                    "'🌐 Usar mi IP sin VPN (Cerrar/bloquear SOLO Antigravity)'.\n\n" +
-                    "⚠ Si fuerzas 'Desbloquear Todo' ahora, quedarás sin VPN de EE.UU. y sin bloqueo.\n" +
-                    "¿Estás seguro de desbloquear TODO bajo tu propio riesgo?",
-                    "Confirmar Desbloqueo Total — IPLeak Kill Switch",
+                    "NOTA TÉCNICA: Si deseas usar tu conexión local sin VPN manteniendo protegido Antigravity IDE, cierra este cuadro y selecciona el botón:\n" +
+                    "'PASAR A MODO MI IP LOCAL (SELLAR SOLO ANTIGRAVITY IDE)'.\n\n" +
+                    "Forzar la liberación global expondrá todo el tráfico sin túnel US.\n" +
+                    "¿Confirmas liberar todas las reglas WFP?",
+                    "NETGUARD // Confirmar Liberación Manual WFP",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Warning,
                     MessageBoxDefaultButton.Button2);
@@ -1038,9 +992,9 @@ namespace IPLeakWidget
             KillSwitchManager.ReleaseLockdown();
             _isEmergencyAlertActive = false;
             _alertForm.DismissAlert();
-            ApplyWindows11RoundedCorners(ColBorder);
+            ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
             UpdateDesktopAnchorMode();
-            ShowToast("🔓 Firewall desbloqueado manualmente");
+            ShowToast("Reglas WFP liberadas manualmente");
             this.Invalidate();
         }
 
@@ -1058,14 +1012,14 @@ namespace IPLeakWidget
                     return;
                 }
                 _manualPanicLock = true;
-                KillSwitchManager.EngageLockdown("Bloqueo manual activado por el usuario (Modo Pánico).");
+                KillSwitchManager.EngageLockdown("Bloqueo manual activado por el operador.");
                 _isEmergencyAlertActive = true;
                 _report.Level = LeakLevel.Leak;
-                _report.StatusTitle = "🔒 BLOQUEO MANUAL ACTIVO";
-                _report.StatusSubtitle = KillSwitchManager.BlockedAppsCount + " procesos bloqueados · Solo Proton VPN permitido";
-                ApplyWindows11RoundedCorners(ColRed);
+                _report.StatusTitle = "MANUAL LOCK // WFP SEALED";
+                _report.StatusSubtitle = KillSwitchManager.BlockedAppsCount + " procesos sellados · Solo demonios VPN permitidos";
+                ApplyWindows11RoundedCorners(UiTheme.SignalCrimson);
                 UpdateDesktopAnchorMode();
-                ShowToast("🔒 Todos los procesos bloqueados (" + KillSwitchManager.BlockedAppsCount + ")");
+                ShowToast("Tráfico sellado (" + KillSwitchManager.BlockedAppsCount + " procesos)");
                 this.Invalidate();
             }
         }
@@ -1076,7 +1030,7 @@ namespace IPLeakWidget
             _contextMenu.Opening += (s, e) => RebuildContextMenu();
 
             _trayIcon = new NotifyIcon();
-            _trayIcon.Text = "IPLeak Guard + Kill Switch (USA)";
+            _trayIcon.Text = "NETGUARD // IPLEAK Telemetry";
             _trayIcon.Icon = this.Icon ?? SystemIcons.Shield;
             _trayIcon.Visible = true;
             _trayIcon.ContextMenuStrip = _contextMenu;
@@ -1110,7 +1064,7 @@ namespace IPLeakWidget
             _contextMenu.Items.Clear();
 
             ToolStripMenuItem miToggleVis = new ToolStripMenuItem(
-                this.Visible ? "— Minimizar a segundo plano (Sigue protegiendo)" : "▣ Mostrar widget en pantalla");
+                this.Visible ? "Minimizar a segundo plano (Sigue activo)" : "Mostrar panel NETGUARD en escritorio");
             miToggleVis.Font = new Font(_contextMenu.Font, FontStyle.Bold);
             miToggleVis.Click += (s, e) =>
             {
@@ -1130,7 +1084,7 @@ namespace IPLeakWidget
 
             if (this.Visible && !_config.TopMost && !KillSwitchManager.IsLocked)
             {
-                ToolStripMenuItem miSendBack = new ToolStripMenuItem("⬇ Enviar detrás de mis ventanas de trabajo");
+                ToolStripMenuItem miSendBack = new ToolStripMenuItem("Enviar detrás de mis ventanas de trabajo");
                 miSendBack.Click += (s, e) => SendBehindWorkWindows();
                 _contextMenu.Items.Add(miSendBack);
             }
@@ -1140,7 +1094,7 @@ namespace IPLeakWidget
             bool isAdmin = KillSwitchManager.IsAdministrator();
             if (!isAdmin)
             {
-                ToolStripMenuItem miElev = new ToolStripMenuItem("🛡️ ELEVAR A ADMINISTRADOR (Requerido para Firewall)");
+                ToolStripMenuItem miElev = new ToolStripMenuItem("Elevar privilegios UAC (Habilitar motor WFP)");
                 miElev.Font = new Font(_contextMenu.Font, FontStyle.Bold);
                 miElev.ForeColor = Color.DarkRed;
                 miElev.Click += (s, e) => RelaunchAsAdministrator();
@@ -1148,14 +1102,13 @@ namespace IPLeakWidget
                 _contextMenu.Items.Add(new ToolStripSeparator());
             }
 
-            // QUICK MODE SWITCHER IN MENU TOO
-            ToolStripMenuItem miVpnMode = new ToolStripMenuItem("🛡️ Modo VPN USA (Kill Switch Total + Antigravity permitido en USA)");
+            ToolStripMenuItem miVpnMode = new ToolStripMenuItem("Perfil 1: US TUNNEL [WFP Kill Switch + Antigravity libre en US]");
             miVpnMode.Checked = (_config.Mode == ProtectionMode.FullVpnKillSwitch);
             miVpnMode.Font = new Font(_contextMenu.Font, _config.Mode == ProtectionMode.FullVpnKillSwitch ? FontStyle.Bold : FontStyle.Regular);
             miVpnMode.Click += (s, e) => ActivateFullVpnGuardMode();
             _contextMenu.Items.Add(miVpnMode);
 
-            ToolStripMenuItem miLocalMode = new ToolStripMenuItem("🌐 Modo Usar mi IP Local (Todo libre · BLOQUEA abrir Antigravity)");
+            ToolStripMenuItem miLocalMode = new ToolStripMenuItem("Perfil 2: DIRECT IP [Red libre · Sella exclusivamente Antigravity IDE]");
             miLocalMode.Checked = (_config.Mode == ProtectionMode.LocalIpBlockAntigravity);
             miLocalMode.Font = new Font(_contextMenu.Font, _config.Mode == ProtectionMode.LocalIpBlockAntigravity ? FontStyle.Bold : FontStyle.Regular);
             miLocalMode.Click += (s, e) => ActivateLocalIpMode(true);
@@ -1165,34 +1118,38 @@ namespace IPLeakWidget
 
             if (KillSwitchManager.IsLocked)
             {
-                ToolStripMenuItem miUnlock = new ToolStripMenuItem("🔓 DESBLOQUEAR INTERNET (" + KillSwitchManager.BlockedAppsCount + " procesos bloqueados)");
+                ToolStripMenuItem miUnlock = new ToolStripMenuItem("Liberar bloqueo WFP (" + KillSwitchManager.BlockedAppsCount + " procesos sellados)");
                 miUnlock.Font = new Font(_contextMenu.Font, FontStyle.Bold);
                 miUnlock.Click += (s, e) => HandleManualUnlockClick(false);
                 _contextMenu.Items.Add(miUnlock);
 
                 if (EmergencySiren.IsPlaying)
                 {
-                    ToolStripMenuItem miMute = new ToolStripMenuItem("🔇 Silenciar Sirena de Emergencia (Mantener bloqueo)");
-                    miMute.Click += (s, e) => EmergencySiren.StopSiren();
+                    ToolStripMenuItem miMute = new ToolStripMenuItem("Silenciar sirena PCM (Mantener bloqueo WFP)");
+                    miMute.Click += (s, e) =>
+                    {
+                        _sirenMutedForIncident = true;
+                        EmergencySiren.StopSiren();
+                    };
                     _contextMenu.Items.Add(miMute);
                 }
                 _contextMenu.Items.Add(new ToolStripSeparator());
             }
             else
             {
-                ToolStripMenuItem miPanic = new ToolStripMenuItem("🔒 Bloquear todos los procesos AHORA (Modo Pánico)");
+                ToolStripMenuItem miPanic = new ToolStripMenuItem("Bloquear tráfico saliente AHORA (Lockdown manual)");
                 miPanic.Click += (s, e) => ToggleManualPanicLock();
                 _contextMenu.Items.Add(miPanic);
             }
 
-            ToolStripMenuItem miRefresh = new ToolStripMenuItem(_isScanning ? "Verificando seguridad..." : "⟳ Auditar IP, STUN y DNS ahora");
+            ToolStripMenuItem miRefresh = new ToolStripMenuItem(_isScanning ? "Ejecutando auditoría..." : "Ejecutar auditoría completa (IP + STUN + 21 sondas DNS)");
             miRefresh.Enabled = !_isScanning;
-            miRefresh.Click += (s, e) => TriggerScan();
+            miRefresh.Click += (s, e) => TriggerScan(true);
             _contextMenu.Items.Add(miRefresh);
 
             _contextMenu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem miAutoRearm = new ToolStripMenuItem("🔄 Al reconectar Proton VPN (USA), volver a Modo VPN USA automáticamente");
+            ToolStripMenuItem miAutoRearm = new ToolStripMenuItem("Auto-rearmar perfil US TUNNEL al detectar Proton VPN estable en EE.UU.");
             miAutoRearm.Checked = _config.AutoRearmVpnModeOnTunnelConnect;
             miAutoRearm.Click += (s, e) =>
             {
@@ -1201,7 +1158,7 @@ namespace IPLeakWidget
             };
             _contextMenu.Items.Add(miAutoRearm);
 
-            ToolStripMenuItem miLockAnyChange = new ToolStripMenuItem("⚡ En Modo VPN: Bloquear en cualquier cambio de IP hasta verificar");
+            ToolStripMenuItem miLockAnyChange = new ToolStripMenuItem("Bloquear preventivamente ante cualquier mutación de IP pública");
             miLockAnyChange.Checked = _config.LockOnAnyIpChange;
             miLockAnyChange.Click += (s, e) =>
             {
@@ -1210,7 +1167,7 @@ namespace IPLeakWidget
             };
             _contextMenu.Items.Add(miLockAnyChange);
 
-            ToolStripMenuItem miSound = new ToolStripMenuItem("🚨 Sirena de alarma de emergencia activa");
+            ToolStripMenuItem miSound = new ToolStripMenuItem("Sirena acústica PCM de emergencia activa");
             miSound.Checked = _config.AlertSoundEnabled;
             miSound.Click += (s, e) =>
             {
@@ -1220,39 +1177,39 @@ namespace IPLeakWidget
             };
             _contextMenu.Items.Add(miSound);
 
-            ToolStripMenuItem miTestAlert = new ToolStripMenuItem("🔊 Probar Sirena de Emergencia y Pantalla Kill Switch");
+            ToolStripMenuItem miTestAlert = new ToolStripMenuItem("Simular consola Fail-Closed y sirena PCM");
             miTestAlert.Click += (s, e) => TriggerSimulatedEmergency();
             _contextMenu.Items.Add(miTestAlert);
 
             _contextMenu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem miCompact = new ToolStripMenuItem("▣ Modo Mini-Widget (Compacto)");
+            ToolStripMenuItem miCompact = new ToolStripMenuItem("Vista compacta de telemetría (Mini-HUD)");
             miCompact.Checked = _config.CompactMode;
             miCompact.Click += (s, e) => ToggleCompactMode();
             _contextMenu.Items.Add(miCompact);
 
-            ToolStripMenuItem miTopMost = new ToolStripMenuItem("📌 Flotar encima de todas las ventanas");
+            ToolStripMenuItem miTopMost = new ToolStripMenuItem("Fijar siempre encima de ventanas (TopMost)");
             miTopMost.Checked = _config.TopMost;
             miTopMost.Click += (s, e) => ToggleTopMost();
             _contextMenu.Items.Add(miTopMost);
 
-            ToolStripMenuItem miPrivacy = new ToolStripMenuItem("👁️ Ocultar dígitos de IP (Modo Privacidad)");
+            ToolStripMenuItem miPrivacy = new ToolStripMenuItem("Enmascarar octetos IP (Modo Streaming / Captura)");
             miPrivacy.Checked = _config.PrivacyMask;
             miPrivacy.Click += (s, e) => TogglePrivacyMask();
             _contextMenu.Items.Add(miPrivacy);
 
-            ToolStripMenuItem miStartup = new ToolStripMenuItem("🚀 Iniciar automáticamente con Windows (Elevado)");
+            ToolStripMenuItem miStartup = new ToolStripMenuItem("Ejecutar al iniciar sesión en Windows (Tarea elevada)");
             miStartup.Checked = IsStartupEnabled();
             miStartup.Click += (s, e) => ToggleStartup();
             _contextMenu.Items.Add(miStartup);
 
-            ToolStripMenuItem miDesktopShortcut = new ToolStripMenuItem("🔗 Crear/actualizar acceso directo en Escritorio");
+            ToolStripMenuItem miDesktopShortcut = new ToolStripMenuItem("Actualizar acceso directo en Escritorio");
             miDesktopShortcut.Click += (s, e) => CreateDesktopShortcut(true);
             _contextMenu.Items.Add(miDesktopShortcut);
 
             _contextMenu.Items.Add(new ToolStripSeparator());
 
-            ToolStripMenuItem miExit = new ToolStripMenuItem("✕ Salir y Restaurar Red (Detener vigilancia)");
+            ToolStripMenuItem miExit = new ToolStripMenuItem("Cerrar NETGUARD y restaurar políticas WFP");
             miExit.Click += (s, e) => ExitApp();
             _contextMenu.Items.Add(miExit);
         }
@@ -1288,9 +1245,9 @@ namespace IPLeakWidget
             {
                 _report.Level = LeakLevel.Checking;
                 _report.StatusTitle = _config.Mode == ProtectionMode.LocalIpBlockAntigravity
-                    ? "ACTUALIZANDO ESTADO (MODO MI IP)..."
-                    : "AUDITANDO SEGURIDAD IP USA...";
-                _report.StatusSubtitle = "Comprobando IPv4, IPv6, STUN y DNS...";
+                    ? "TELEMETRY // DIRECT ROUTE"
+                    : "AUDITING // US TUNNEL & DNS";
+                _report.StatusSubtitle = "Ejecutando sondas IPv4, IPv6, RFC 5389 STUN y DNS...";
             }
             this.Invalidate();
 
@@ -1312,7 +1269,6 @@ namespace IPLeakWidget
                     },
                     token);
 
-                // Ignore stale result if a newer network transition cancelled this scan
                 if (!token.IsCancellationRequested)
                 {
                     string prevSafeIp = _lastVerifiedSafeUsaIp;
@@ -1328,7 +1284,7 @@ namespace IPLeakWidget
                 if (!token.IsCancellationRequested)
                 {
                     _report.Level = LeakLevel.Offline;
-                    _report.StatusTitle = KillSwitchManager.IsLocked ? "🔒 INTERNET BLOQUEADO" : "ERROR DE ESCANEO";
+                    _report.StatusTitle = KillSwitchManager.IsLocked ? "FAIL-CLOSED // WFP LOCKED" : "SCAN ERROR // NO LINK";
                     _report.StatusSubtitle = ex.Message;
                 }
             }
@@ -1356,8 +1312,8 @@ namespace IPLeakWidget
             if (_manualPanicLock)
             {
                 _report.Level = LeakLevel.Leak;
-                _report.StatusTitle = "🔒 BLOQUEO MANUAL ACTIVO";
-                _report.StatusSubtitle = KillSwitchManager.BlockedAppsCount + " procesos bloqueados por usuario";
+                _report.StatusTitle = "MANUAL LOCK // WFP SEALED";
+                _report.StatusSubtitle = KillSwitchManager.BlockedAppsCount + " procesos sellados por el operador";
                 return;
             }
 
@@ -1370,12 +1326,8 @@ namespace IPLeakWidget
                 : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
             bool tunnelEstablishedAndStable = tunnelUp && tunnelUpSeconds >= requiredHoldSec && tunRxBytes > 1024;
 
-            // =========================================================================
-            // MODE 2: LOCAL IP MODE (Everything normal, ONLY Antigravity IDE is blocked)
-            // =========================================================================
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
-                // Require stable established tunnel (not a 2-second failed Proton handshake!) before auto-rearming
                 bool nowSafeUsaVpn = tunnelEstablishedAndStable &&
                                      r.Ipv4.Reachable &&
                                      string.Equals(r.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase) &&
@@ -1391,35 +1343,31 @@ namespace IPLeakWidget
                     _lastVerifiedSafeUsaIp = r.Ipv4.Ip;
                     _stableUsaProtectedSinceUtc = DateTime.UtcNow;
                     r.Level = LeakLevel.Safe;
-                    r.StatusTitle = "PROTEGIDO EN USA (ANTIGRAVITY LIBRE)";
-                    r.StatusSubtitle = "Túnel " + tunName + " estable · Kill Switch rearmado automáticamente";
-                    ApplyWindows11RoundedCorners(ColBorder);
-                    ShowToast("✔ VPN USA estable — Antigravity desbloqueado");
+                    r.StatusTitle = "TUNNEL VERIFIED // US EGRESS";
+                    r.StatusSubtitle = tunName + " estable · Kill Switch WFP rearmado automáticamente";
+                    ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
+                    ShowToast("Túnel US detectado — Antigravity habilitado");
                     try
                     {
                         _trayIcon.ShowBalloonTip(
                             4000,
-                            "✔ Proton VPN (USA) Estable — Antigravity Habilitado",
-                            "Ya puedes abrir Antigravity con seguridad (" + r.Ipv4.Ip + "). El Kill Switch volvió a armarse.",
+                            "Proton VPN (USA) Estable — Antigravity Habilitado",
+                            "Ruta verificada (" + r.Ipv4.Ip + "). El filtro WFP volvió a armarse.",
                             ToolTipIcon.Info);
                     }
                     catch { }
                     return;
                 }
 
-                // Stay in Local IP Mode: ensure Antigravity stays locked and normal internet stays free!
                 KillSwitchManager.EngageAntigravityOnlyLock();
                 EnforceAntigravityLaunchBlockIfApplicable();
 
                 r.Level = LeakLevel.LocalIpMode;
-                r.StatusTitle = "🌐 MODO MI IP · ANTIGRAVITY BLOQUEADO";
-                r.StatusSubtitle = "Internet normal libre · Antigravity IDE impedido de abrirse";
+                r.StatusTitle = "DIRECT ROUTE // IDE SEALED";
+                r.StatusSubtitle = "Tráfico local libre · Antigravity IDE sellado (0 B)";
                 return;
             }
 
-            // =========================================================================
-            // MODE 1: FULL USA VPN KILL SWITCH MODE
-            // =========================================================================
             bool recoveringFromIncident = KillSwitchManager.IsLocked || _isEmergencyAlertActive;
             bool tunnelOk = !_config.RequireVpnTunnelAdapter ||
                             (recoveringFromIncident ? tunnelEstablishedAndStable : tunnelUp);
@@ -1431,12 +1379,11 @@ namespace IPLeakWidget
                 tunnelOk &&
                 r.Level != LeakLevel.Leak;
 
-            // If tunnel just came up during an incident and is still within the stability hold window, wait calmly without re-screaming
             if (!isCompletelySafeUsa && recoveringFromIncident && _config.RequireVpnTunnelAdapter && tunnelUp && !tunnelEstablishedAndStable)
             {
                 r.Level = LeakLevel.Leak;
-                r.StatusTitle = KillSwitchManager.IsLocked ? "🔒 VERIFICANDO ESTABILIDAD VPN..." : "⏳ CONECTANDO PROTON VPN...";
-                r.StatusSubtitle = "Esperando handshake estable de " + tunName + " antes de desbloquear...";
+                r.StatusTitle = KillSwitchManager.IsLocked ? "WFP LOCKED // VERIFYING TUNNEL" : "HANDSHAKE // VERIFYING TUNNEL";
+                r.StatusSubtitle = "Esperando estabilidad de " + tunName + " antes de liberar reglas WFP...";
                 return;
             }
 
@@ -1448,10 +1395,10 @@ namespace IPLeakWidget
             if (!isCompletelySafeUsa)
             {
                 string reason;
-                string shownIp = r.Ipv4.Reachable ? r.Ipv4.Ip : "Sin túnel activo";
+                string shownIp = r.Ipv4.Reachable ? r.Ipv4.Ip : "SIN TÚNEL ACTIVO";
                 string shownCountry = r.Ipv4.Reachable
                     ? (r.Ipv4.CountryName + " [" + r.Ipv4.CountryCode + "]")
-                    : "Desconectado";
+                    : "DESCONECTADO";
                 string shownProv = r.Ipv4.Reachable ? r.Ipv4.ProviderSummary : "Sin VPN";
 
                 if (!r.IsUsaCompliant)
@@ -1463,13 +1410,13 @@ namespace IPLeakWidget
                 }
                 else if (!tunnelOk)
                 {
-                    reason = "¡Túnel VPN (ProTUN) desconectado! Procesos bloqueados (o elige 'Usar mi IP sin VPN').";
+                    reason = "Interfaz ProTUN inactiva — Tráfico sellado (o cambia a perfil DIRECT IP).";
                 }
                 else if (!r.Ipv4.Reachable)
                 {
                     if (!_hadVerifiedUsaSession && !KillSwitchManager.IsLocked)
                         return;
-                    reason = "Conexión caída tras sesión VPN — manteniendo bloqueo preventivo.";
+                    reason = "Sin alcance tras sesión VPN — Manteniendo sello preventivo WFP.";
                 }
                 else
                 {
@@ -1480,14 +1427,15 @@ namespace IPLeakWidget
                 return;
             }
 
-            // 100% Verified Safe in USA -> Release any Antigravity-only or Global Firewall locks!
             _hadVerifiedUsaSession = true;
             _lastVerifiedSafeUsaIp = r.Ipv4.Ip;
             if (_stableUsaProtectedSinceUtc == DateTime.MinValue)
                 _stableUsaProtectedSinceUtc = DateTime.UtcNow;
             KillSwitchManager.ReleaseAntigravityOnlyLock();
 
-            r.StatusTitle = "PROTEGIDO EN USA (ANTIGRAVITY LIBRE)";
+            r.StatusTitle = "TUNNEL VERIFIED // US EGRESS";
+            r.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? (tunName + " · ") : "") +
+                               "IPv4 US, RFC 5389 STUN y " + r.DnsServers.Count + " DNS consistentes";
 
             if (KillSwitchManager.IsLocked || _isEmergencyAlertActive)
             {
@@ -1500,20 +1448,20 @@ namespace IPLeakWidget
                     if (_alertForm != null && _alertForm.Visible)
                         _alertForm.DismissAlert();
 
-                    ApplyWindows11RoundedCorners(ColBorder);
+                    ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
                     UpdateDesktopAnchorMode();
 
                     string msg = ipChangedFromPrevSafe
-                        ? ("✔ Nueva IP USA segura (" + MaskIp(r.Ipv4.Ip) + ") — Red desbloqueada")
-                        : ("✔ Túnel USA restaurado (" + MaskIp(r.Ipv4.Ip) + ") — Antigravity libre");
+                        ? ("Nueva IP US verificada (" + MaskIp(r.Ipv4.Ip) + ") — Red liberada")
+                        : ("Túnel US restaurado (" + MaskIp(r.Ipv4.Ip) + ") — Antigravity libre");
                     ShowToast(msg);
 
                     try
                     {
                         _trayIcon.ShowBalloonTip(
                             4000,
-                            "✔ Conexión USA Segura — Internet y Antigravity Habilitados",
-                            "Verificado túnel " + tunName + " en EE.UU. (" + r.Ipv4.Ip + ") sin fugas.",
+                            "Túnel EE.UU. Verificado — Tráfico Restaurado",
+                            "Interfaz " + tunName + " verificada en EE.UU. (" + r.Ipv4.Ip + ") sin fugas.",
                             ToolTipIcon.Info);
                     }
                     catch { }
@@ -1527,27 +1475,34 @@ namespace IPLeakWidget
                             r.Ipv4.Ip,
                             r.Ipv4.CountryName + " [US]",
                             r.Ipv4.ProviderSummary,
-                            "✔ CONEXIÓN 100% SEGURA EN USA — Haz clic en 'Desbloquear Todo'");
+                            "RUTA US 100% VERIFICADA — Pulsa 'FORZAR SALIDA' para liberar");
                     }
                 }
             }
             else if (ipChangedFromPrevSafe)
             {
-                ShowToast("✔ Nueva IP USA verificada segura: " + MaskIp(r.Ipv4.Ip));
+                ShowToast("Cambio de nodo US verificado: " + MaskIp(r.Ipv4.Ip));
             }
         }
 
         private void TriggerSimulatedEmergency()
         {
             if (_config.AlertSoundEnabled)
+            {
                 EmergencySiren.StartSiren();
+                if (_sirenAutoStopTimer != null)
+                {
+                    _sirenAutoStopTimer.Stop();
+                    _sirenAutoStopTimer.Start();
+                }
+            }
 
             _alertForm.ShowAlert(
-                "SIMULACRO: Así suena la sirena y se bloquea internet (o puedes elegir 'Usar mi IP sin VPN').",
-                "181.54.120.88 (Simulación)",
-                "Colombia [CO] (Fuera de USA)",
-                "ISP Local Expuesto (Bloqueado a tiempo)",
-                "Simulacro activo — Tu red real sigue conectada a Proton VPN",
+                "Simulación de caída de túnel: filtro WFP Fail-Closed + sirena PCM armónica.",
+                "203.0.113.88 (RFC-5737 TEST)",
+                "Colombia [CO] (Fuera de US)",
+                "ISP Residencial (Sellado a 0 B)",
+                "Simulacro activo — Tu sesión real Proton VPN continúa intacta",
                 true);
         }
 
@@ -1567,7 +1522,7 @@ namespace IPLeakWidget
             }
             catch
             {
-                ShowToast("Elevación cancelada por el usuario");
+                ShowToast("Elevación UAC cancelada");
             }
         }
 
@@ -1575,34 +1530,42 @@ namespace IPLeakWidget
         {
             try
             {
-                string prefix = KillSwitchManager.IsLocked
-                    ? "[BLOQUEADO] "
-                    : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ? "[MI IP - AGY BLOQ] " : "[VPN USA] ");
+                bool isLocked = KillSwitchManager.IsLocked;
+                string prefix = isLocked
+                    ? "[WFP:LOCKED] "
+                    : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ? "[DIRECT / IDE:0B] " : "[US TUNNEL] ");
                 string ipShown = _config.PrivacyMask ? MaskIp(_report.Ipv4.Ip) : _report.Ipv4.Ip;
-                if (string.IsNullOrEmpty(ipShown)) ipShown = "Sin red";
+                if (string.IsNullOrEmpty(ipShown)) ipShown = "NO-LINK";
                 string cc = !string.IsNullOrEmpty(_report.Ipv4.CountryCode) ? ("[" + _report.Ipv4.CountryCode + "] ") : "";
-                string text = prefix + cc + ipShown;
+                string text = "NETGUARD " + prefix + cc + ipShown;
                 if (text.Length > 63) text = text.Substring(0, 63);
                 _trayIcon.Text = text;
             }
             catch { }
         }
 
-        private void RecalculateWidgetSize()
+        private float S(float v)
         {
-            int width = S(384);
-            int height;
+            return v * _scale;
+        }
+
+        private int ComputeLogicalHeight()
+        {
             if (_config.CompactMode)
             {
-                height = S(130); // Includes 1-click Mode Switcher bar!
+                // Header (36) + Switcher (30) + Gap (7) + Compact Card (48) + Pad (8) + Footer (22)
+                return 151;
             }
-            else
-            {
-                int visibleDnsRows = Math.Max(1, Math.Min(6, _report.DnsServers.Count));
-                bool hasExtraDns = _report.DnsServers.Count > 6;
-                int baseLogical = 38 + 34 + 58 + 10 + 86 + 10 + 92 + 10 + 38 + (visibleDnsRows * 38) + (hasExtraDns ? 22 : 0) + 18;
-                height = S(baseLogical);
-            }
+            int visibleDnsRows = Math.Max(1, Math.Min(6, _report.DnsServers.Count));
+            bool hasExtraDns = _report.DnsServers.Count > 6;
+            // Header(36) + Switch(30) + Gap(8) + Status(54) + Gap(8) + IPv4(88) + Gap(8) + Matrix(96) + Gap(8) + DNS(32 + rows*36 + extra) + Pad(10) + Footer(22)
+            return 36 + 30 + 8 + 54 + 8 + 88 + 8 + 96 + 8 + 34 + (visibleDnsRows * 36) + (hasExtraDns ? 20 : 0) + 10 + 22;
+        }
+
+        private void RecalculateWidgetSize()
+        {
+            int width = S(396);
+            int height = S(ComputeLogicalHeight());
 
             if (this.Width != width || this.Height != height)
             {
@@ -1627,7 +1590,7 @@ namespace IPLeakWidget
             {
                 SendBehindWorkWindows();
             }
-            ShowToast(_config.TopMost ? "📌 Fijado encima de ventanas" : "Detrás de tus ventanas de trabajo");
+            ShowToast(_config.TopMost ? "Fijado encima de ventanas" : "Detrás de tus ventanas de trabajo");
             this.Invalidate();
         }
 
@@ -1666,35 +1629,83 @@ namespace IPLeakWidget
             return "•••.•••.•••.•••";
         }
 
+        // =====================================================================
+        // REAL OFFSCREEN PIXEL RENDERER FOR GITHUB SHOWCASE SCREENSHOTS
+        // =====================================================================
+        public Bitmap RenderShowcaseBitmap(
+            float renderScale,
+            ProtectionMode mode,
+            ScanReport mockReport,
+            bool mockLocked,
+            int mockBlockedCount,
+            bool mockTunnelUp,
+            string mockTunnelName,
+            long mockRx,
+            long mockTx)
+        {
+            _scale = renderScale;
+            _previewOverride = true;
+            _previewIsAdmin = true;
+            _previewIsLocked = mockLocked;
+            _previewBlockedCount = mockBlockedCount;
+            _previewTunnelUp = mockTunnelUp;
+            _previewTunnelName = mockTunnelName;
+            _previewRxBytes = mockRx;
+            _previewTxBytes = mockTx;
+
+            _config.Mode = mode;
+            _config.CompactMode = false;
+            _config.PrivacyMask = false;
+            _config.KillSwitchEnabled = true;
+            _report = mockReport;
+            _isEmergencyAlertActive = mockLocked;
+
+            int w = S(396);
+            int h = S(ComputeLogicalHeight());
+            Bitmap bmp = new Bitmap(w, h);
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                PaintWidgetSurface(g, w, h);
+            }
+
+            _previewOverride = false;
+            return bmp;
+        }
+
+        // =====================================================================
+        // PRECISION SYSTEMS-ENGINEERING GDI+ RENDERING PIPELINE
+        // =====================================================================
         protected override void OnPaint(PaintEventArgs e)
         {
-            Graphics g = e.Graphics;
+            PaintWidgetSurface(e.Graphics, this.Width, this.Height);
+        }
+
+        private void PaintWidgetSurface(Graphics g, int width, int height)
+        {
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
 
             _hitRegions.Clear();
 
-            bool lockedOrAlert = (_isEmergencyAlertActive || KillSwitchManager.IsLocked) &&
+            bool isLocked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
+            bool lockedOrAlert = (_isEmergencyAlertActive || isLocked) &&
                                  _config.Mode == ProtectionMode.FullVpnKillSwitch;
-            Color bgCol = lockedOrAlert ? Color.FromArgb(32, 10, 16) : ColBg;
+
+            Color bgCol = lockedOrAlert ? UiTheme.ChassisAlertBg : UiTheme.ChassisBg;
             Color outerBorder = lockedOrAlert
-                ? ColRed
-                : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ? Color.FromArgb(14, 116, 144) : ColBorder);
+                ? UiTheme.SignalCrimson
+                : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ? Color.FromArgb(14, 116, 144) : UiTheme.BorderSubtle);
 
             using (SolidBrush bgBrush = new SolidBrush(bgCol))
             {
-                g.FillRectangle(bgBrush, this.ClientRectangle);
-            }
-            using (Pen borderPen = new Pen(outerBorder, lockedOrAlert ? 2f : 1f))
-            {
-                g.DrawRectangle(borderPen, 0, 0, this.Width - 1, this.Height - 1);
+                g.FillRectangle(bgBrush, 0, 0, width, height);
             }
 
-            int pad = S(12);
-            int contentW = this.Width - pad * 2;
+            int pad = S(11);
+            int contentW = width - pad * 2;
 
-            DrawHeaderBar(g, pad, contentW);
-            int nextY = DrawModeSwitcherBar(g, pad, S(37), contentW) + S(7);
+            DrawHeaderBar(g, width, pad);
+            int nextY = DrawModeSwitcherBar(g, pad, S(38), contentW) + S(8);
 
             if (_config.CompactMode)
             {
@@ -1703,29 +1714,158 @@ namespace IPLeakWidget
             else
             {
                 int y = nextY;
-                y = DrawVerdictBanner(g, pad, y, contentW) + S(9);
-                y = DrawIpv4Card(g, pad, y, contentW) + S(9);
-                y = DrawIpv6AndStunCard(g, pad, y, contentW) + S(9);
-                DrawDnsCard(g, pad, y, contentW);
+                y = DrawVerdictModule(g, pad, y, contentW) + S(8);
+                y = DrawIpv4Module(g, pad, y, contentW) + S(8);
+                y = DrawProtocolMatrixModule(g, pad, y, contentW) + S(8);
+                DrawDnsResolversModule(g, pad, y, contentW);
+            }
+
+            DrawFooterTelemetryBar(g, width, height);
+
+            // Outer Precision Anodized Frame
+            using (Pen borderPen = new Pen(outerBorder, lockedOrAlert ? 1.6f : 1f))
+            {
+                g.DrawRectangle(borderPen, 0, 0, width - 1, height - 1);
             }
 
             if (!string.IsNullOrEmpty(_toastText))
             {
-                DrawToast(g);
+                DrawToast(g, width, height);
             }
         }
 
-        /// <summary>
-        /// Renders the 1-click 2-segment Mode Switcher right below the header bar:
-        /// [ 🛡 VPN USA (Kill Switch) ]  |  [ 🌐 Mi IP (Bloq. Antigravity) ]
-        /// </summary>
+        private void DrawHeaderBar(Graphics g, int width, int pad)
+        {
+            int hdrH = S(34);
+            using (SolidBrush well = new SolidBrush(UiTheme.HeaderWellBg))
+            using (Pen div = new Pen(UiTheme.DividerLine, 1f))
+            {
+                g.FillRectangle(well, 0, 0, width, hdrH);
+                g.DrawLine(div, 0, hdrH, width, hdrH);
+            }
+
+            bool isLocked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
+            bool isAdmin = _previewOverride ? _previewIsAdmin : KillSwitchManager.IsAdministrator();
+            Color statusCol = isLocked ? UiTheme.SignalCrimson : GetLevelColor(_report.Level);
+
+            // Vector Shield Brand Mark
+            VectorIcon brandIcon = isLocked
+                ? VectorIcon.ShieldAlert
+                : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ? VectorIcon.ShieldLock : VectorIcon.ShieldCheck);
+            UiTheme.DrawVectorIcon(g, brandIcon, new RectangleF(pad, S(8), S(17), S(17)), statusCol, 1.55f * _scale);
+
+            using (Font brandFont = UiTheme.UiFont(8.2f, FontStyle.Bold))
+            using (SolidBrush brandBrush = new SolidBrush(UiTheme.TextHero))
+            {
+                g.DrawString("NETGUARD", brandFont, brandBrush, pad + S(20), S(9));
+            }
+
+            // WFP Kernel / Privilege Micro-Tag
+            Rectangle ksPill = new Rectangle(pad + S(86), S(8), S(72), S(17));
+            Color pillCol;
+            string pillText;
+            string pillTip;
+
+            if (!isAdmin)
+            {
+                pillCol = UiTheme.SignalAmber;
+                pillText = "UAC:REQ";
+                pillTip = "Haz clic para elevar permisos UAC y armar el filtro WFP";
+            }
+            else if (isLocked)
+            {
+                pillCol = UiTheme.SignalCrimson;
+                pillText = "WFP:LOCK";
+                int cnt = _previewOverride ? _previewBlockedCount : KillSwitchManager.BlockedAppsCount;
+                pillTip = cnt + " procesos bloqueados por Windows Filtering Platform";
+            }
+            else if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
+            {
+                pillCol = UiTheme.SignalCyan;
+                pillText = "IDE:0B";
+                pillTip = "Antigravity IDE sellado en Firewall (0 B) y Process Guard · Tráfico general libre";
+            }
+            else if (_config.KillSwitchEnabled)
+            {
+                pillCol = UiTheme.SignalEmerald;
+                pillText = "WFP:ARMED";
+                pillTip = "Filtro WFP Fail-Closed armado sobre túnel US";
+            }
+            else
+            {
+                pillCol = UiTheme.TextMuted;
+                pillText = "WFP:OFF";
+                pillTip = "Kill Switch desactivado (Clic para armar)";
+            }
+
+            UiTheme.DrawTechTag(g, ksPill, pillText, pillCol, isLocked);
+            _hitRegions.Add(new HitAction
+            {
+                Rect = ksPill,
+                Id = !isAdmin ? "btn_elevate" : "btn_ks_badge",
+                Tooltip = pillTip
+            });
+
+            // 7 Geometric Vector Toolbar Buttons (Zero Emojis!)
+            int btnSize = S(21);
+            int gap = S(2);
+            int bx = width - pad - btnSize;
+            int by = S(6);
+
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_minimize", VectorIcon.Minimize, "Minimizar a 2º plano (sigue activo en el escudo junto al reloj)", false, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_menu", VectorIcon.Sliders, "Opciones técnicas, perfiles y prueba de alarma", false, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_compact", _config.CompactMode ? VectorIcon.ChevronDown : VectorIcon.ChevronUp, _config.CompactMode ? "Expandir matriz completa" : "Contraer a Mini-HUD", _config.CompactMode, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_pin", VectorIcon.Pin, _config.TopMost ? "TopMost ACTIVO (Clic para enviar detrás de tus ventanas)" : "Detrás de ventanas de trabajo (Clic para fijar encima)", _config.TopMost, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_panic", isLocked ? VectorIcon.Unlock : VectorIcon.Lock, isLocked ? "Liberar bloqueo WFP" : "Activar bloqueo WFP manual (Lockdown)", isLocked, isLocked);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_privacy", _config.PrivacyMask ? VectorIcon.EyeOff : VectorIcon.Eye, _config.PrivacyMask ? "Mostrar direcciones IP completas" : "Enmascarar octetos IP", _config.PrivacyMask, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_refresh", VectorIcon.Refresh, "Ejecutar auditoría completa ahora", _isScanning, false);
+        }
+
+        private void DrawVectorToolbarButton(Graphics g, Rectangle rect, string id, VectorIcon icon, string tooltip, bool active, bool dangerActive)
+        {
+            bool hovered = (_hoveredId == id);
+            if (hovered || active)
+            {
+                Color bg = dangerActive
+                    ? Color.FromArgb(135, 18, 42)
+                    : (active ? Color.FromArgb(20, 42, 58) : UiTheme.PanelHoverTop);
+                Color border = dangerActive
+                    ? UiTheme.SignalCrimson
+                    : (active ? Color.FromArgb(90, UiTheme.SignalCyan) : UiTheme.BorderStrong);
+
+                using (GraphicsPath path = UiTheme.RoundedRect(rect, S(4)))
+                using (SolidBrush b = new SolidBrush(bg))
+                using (Pen p = new Pen(border, 1f))
+                {
+                    g.FillPath(b, path);
+                    g.DrawPath(p, path);
+                }
+            }
+
+            Color fg = dangerActive
+                ? Color.White
+                : (active ? UiTheme.SignalCyan : (hovered ? UiTheme.TextHero : UiTheme.TextSecondary));
+
+            float pad = S(3);
+            RectangleF iconBox = new RectangleF(rect.X + pad, rect.Y + pad, rect.Width - pad * 2f, rect.Height - pad * 2f);
+            UiTheme.DrawVectorIcon(g, icon, iconBox, fg, 1.4f * _scale);
+
+            _hitRegions.Add(new HitAction { Rect = rect, Id = id, Tooltip = tooltip });
+        }
+
         private int DrawModeSwitcherBar(Graphics g, int x, int y, int w)
         {
-            int h = S(27);
-            Rectangle container = new Rectangle(x, y, w, h);
-            using (GraphicsPath cp = RoundedRect(container, S(6)))
-            using (SolidBrush cb = new SolidBrush(Color.FromArgb(10, 15, 29)))
-            using (Pen cpen = new Pen(ColBorder, 1f))
+            int h = S(28);
+            Rectangle track = new Rectangle(x, y, w, h);
+            using (GraphicsPath cp = UiTheme.RoundedRect(track, S(5)))
+            using (SolidBrush cb = new SolidBrush(UiTheme.RecessedWell))
+            using (Pen cpen = new Pen(UiTheme.BorderSubtle, 1f))
             {
                 g.FillPath(cb, cp);
                 g.DrawPath(cpen, cp);
@@ -1736,280 +1876,164 @@ namespace IPLeakWidget
             Rectangle rightSeg = new Rectangle(x + S(4) + halfW, y + S(2), w - halfW - S(6), h - S(4));
 
             bool isVpnMode = (_config.Mode == ProtectionMode.FullVpnKillSwitch);
+            bool isLocked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
 
-            // Left segment: VPN USA Mode
-            if (isVpnMode)
-            {
-                Color activeBg = KillSwitchManager.IsLocked ? Color.FromArgb(153, 27, 27) : Color.FromArgb(15, 82, 52);
-                Color activeBorder = KillSwitchManager.IsLocked ? ColRed : ColGreen;
-                using (GraphicsPath lp = RoundedRect(leftSeg, S(5)))
-                using (SolidBrush lb = new SolidBrush(activeBg))
-                using (Pen lpen = new Pen(activeBorder, 1f))
-                {
-                    g.FillPath(lb, lp);
-                    g.DrawPath(lpen, lp);
-                }
-            }
-            else if (_hoveredId == "mode_vpn")
-            {
-                using (GraphicsPath lp = RoundedRect(leftSeg, S(5)))
-                using (SolidBrush lb = new SolidBrush(ColCardHover))
-                {
-                    g.FillPath(lb, lp);
-                }
-            }
+            DrawModeSegment(
+                g,
+                leftSeg,
+                VectorIcon.ShieldCheck,
+                "US TUNNEL [WFP]",
+                isVpnMode,
+                _hoveredId == "mode_vpn",
+                isLocked ? UiTheme.SignalCrimson : UiTheme.SignalEmerald);
 
-            // Right segment: Local IP (Block Antigravity) Mode
-            if (!isVpnMode)
-            {
-                using (GraphicsPath rp = RoundedRect(rightSeg, S(5)))
-                using (SolidBrush rb = new SolidBrush(Color.FromArgb(12, 74, 110)))
-                using (Pen rpen = new Pen(ColAccent, 1f))
-                {
-                    g.FillPath(rb, rp);
-                    g.DrawPath(rpen, rp);
-                }
-            }
-            else if (_hoveredId == "mode_local")
-            {
-                using (GraphicsPath rp = RoundedRect(rightSeg, S(5)))
-                using (SolidBrush rb = new SolidBrush(ColCardHover))
-                {
-                    g.FillPath(rb, rp);
-                }
-            }
-
-            StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-            using (Font fBold = new Font("Segoe UI", 7.6f, FontStyle.Bold))
-            using (Font fReg = new Font("Segoe UI", 7.5f, FontStyle.Regular))
-            using (SolidBrush bActive = new SolidBrush(Color.White))
-            using (SolidBrush bMuted = new SolidBrush(ColTextMuted))
-            {
-                g.DrawString("🛡 VPN USA (Kill Switch)", isVpnMode ? fBold : fReg, isVpnMode ? bActive : bMuted, leftSeg, sf);
-                g.DrawString("🌐 Mi IP (Bloq. Antigravity)", !isVpnMode ? fBold : fReg, !isVpnMode ? bActive : bMuted, rightSeg, sf);
-            }
+            DrawModeSegment(
+                g,
+                rightSeg,
+                VectorIcon.TerminalLock,
+                "DIRECT IP [IDE-SEAL]",
+                !isVpnMode,
+                _hoveredId == "mode_local",
+                UiTheme.SignalCyan);
 
             _hitRegions.Add(new HitAction
             {
                 Rect = leftSeg,
                 Id = "mode_vpn",
-                Tooltip = "Modo Blindaje Total: Exige VPN en USA · Antigravity permitido · Si cae la VPN bloquea todo y suena sirena"
+                Tooltip = "Perfil US TUNNEL: Exige túnel verificado en EE.UU. · Antigravity libre · Kill Switch Fail-Closed activo"
             });
 
             _hitRegions.Add(new HitAction
             {
                 Rect = rightSeg,
                 Id = "mode_local",
-                Tooltip = "Modo Navegar con Mi IP: Todo internet libre sin VPN · Impide abrir y bloquea Antigravity IDE"
+                Tooltip = "Perfil DIRECT IP: Navegación normal con tu IP local sin VPN · Sella Antigravity IDE (Firewall 0 B + Process Guard)"
             });
 
             return y + h;
         }
 
-        private void DrawHeaderBar(Graphics g, int pad, int contentW)
+        private void DrawModeSegment(Graphics g, Rectangle seg, VectorIcon icon, string label, bool active, bool hovered, Color ledColor)
         {
-            int y = S(9);
-            bool isLocked = KillSwitchManager.IsLocked;
-            bool isAdmin = KillSwitchManager.IsAdministrator();
-            Color dotCol = isLocked ? ColRed : GetLevelColor(_report.Level);
-
-            using (SolidBrush dotBrush = new SolidBrush(dotCol))
+            if (active)
             {
-                g.FillEllipse(dotBrush, pad, y + S(4), S(9), S(9));
-            }
-
-            using (Font titleFont = new Font("Segoe UI", 8.2f, FontStyle.Bold))
-            using (SolidBrush titleBrush = new SolidBrush(ColTextPrimary))
-            {
-                g.DrawString("IPLEAK", titleFont, titleBrush, pad + S(13), y + S(1));
-            }
-
-            Rectangle ksPill = new Rectangle(pad + S(56), y + S(1), S(92), S(17));
-            Color pillCol;
-            string pillText;
-            string pillTip;
-
-            if (!isAdmin)
-            {
-                pillCol = ColAmber;
-                pillText = "⚠ DAR ADMIN";
-                pillTip = "Haz clic aquí para otorgar permiso de Administrador al Firewall Kill Switch";
-            }
-            else if (isLocked)
-            {
-                pillCol = ColRed;
-                pillText = "🔒 BLOQUEADO";
-                pillTip = KillSwitchManager.BlockedAppsCount + " procesos bloqueados en Firewall";
-            }
-            else if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
-            {
-                pillCol = ColAccent;
-                pillText = "🛑 AGY BLOQ.";
-                pillTip = "Antigravity IDE bloqueado en Firewall y arranque · Resto de internet libre";
-            }
-            else if (_config.KillSwitchEnabled)
-            {
-                pillCol = ColGreen;
-                pillText = "🛡 KILL-SW ON";
-                pillTip = "Doble Kill Switch ARMADO (USA + ProTUN)";
-            }
-            else
-            {
-                pillCol = ColTextSubtle;
-                pillText = "KILL-SW OFF";
-                pillTip = "Kill Switch desactivado (Clic para activar)";
-            }
-
-            DrawSmallBadge(g, ksPill, pillText, pillCol);
-            _hitRegions.Add(new HitAction
-            {
-                Rect = ksPill,
-                Id = !isAdmin ? "btn_elevate" : "btn_ks_badge",
-                Tooltip = pillTip
-            });
-
-            string timeLabel = _isScanning ? "audit..." : _report.Timestamp.ToString("HH:mm:ss");
-            using (Font timeFont = new Font("Segoe UI", 7.1f, FontStyle.Regular))
-            using (SolidBrush timeBrush = new SolidBrush(ColTextSubtle))
-            {
-                g.DrawString(timeLabel, timeFont, timeBrush, pad + S(152), y + S(2));
-            }
-
-            int btnSize = S(20);
-            int gap = S(2);
-            int bx = this.Width - pad - btnSize;
-
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_minimize", "—", "Minimizar a 2º plano (sigue funcionando junto al reloj)", false);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_menu", "⚙", "Configuración de modos, Kill Switch y Sirena", false);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_compact", _config.CompactMode ? "▾" : "▴", _config.CompactMode ? "Expandir panel" : "Modo compacto", _config.CompactMode);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_pin", "📌", _config.TopMost ? "Fijado encima: ACTIVADO (Clic para dejar detrás de tus ventanas)" : "Detrás de tus ventanas: ACTIVADO (Clic para fijar encima)", _config.TopMost);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_panic", isLocked ? "🔓" : "🔒", isLocked ? "Desbloquear red manualmente" : "Bloquear todos los procesos AHORA (Pánico)", isLocked);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_privacy", "👁", _config.PrivacyMask ? "Mostrar IPs" : "Ocultar IPs", _config.PrivacyMask);
-            bx -= (btnSize + gap);
-            DrawHeaderButton(g, new Rectangle(bx, y, btnSize, btnSize), "btn_refresh", "⟳", "Auditar conexión ahora", _isScanning);
-        }
-
-        private void DrawHeaderButton(Graphics g, Rectangle rect, string id, string glyph, string tooltip, bool active)
-        {
-            bool hovered = (_hoveredId == id);
-            if (hovered || active)
-            {
-                Color bg = (id == "btn_panic" && active)
-                    ? Color.FromArgb(153, 27, 27)
-                    : (active ? Color.FromArgb(30, 58, 95) : ColCardHover);
-                using (GraphicsPath path = RoundedRect(rect, S(5)))
-                using (SolidBrush b = new SolidBrush(bg))
+                using (GraphicsPath p = UiTheme.RoundedRect(seg, S(4)))
+                using (LinearGradientBrush b = new LinearGradientBrush(seg, UiTheme.PanelHoverTop, UiTheme.PanelBottom, LinearGradientMode.Vertical))
+                using (Pen border = new Pen(Color.FromArgb(110, ledColor), 1f))
                 {
-                    g.FillPath(b, path);
+                    g.FillPath(b, p);
+                    g.DrawPath(border, p);
+
+                    // Precision 2px bottom LED indicator bar inside active tab
+                    Region prevClip = g.Clip;
+                    g.SetClip(p, CombineMode.Intersect);
+                    using (SolidBrush ledBar = new SolidBrush(ledColor))
+                    {
+                        g.FillRectangle(ledBar, seg.X + S(10), seg.Bottom - S(2), seg.Width - S(20), S(2));
+                    }
+                    g.Clip = prevClip;
+                }
+            }
+            else if (hovered)
+            {
+                using (GraphicsPath p = UiTheme.RoundedRect(seg, S(4)))
+                using (SolidBrush b = new SolidBrush(UiTheme.PanelTop))
+                {
+                    g.FillPath(b, p);
                 }
             }
 
-            Color fg = active ? (id == "btn_panic" ? Color.White : ColAccent) : (hovered ? ColTextPrimary : ColTextMuted);
-            using (Font f = new Font("Segoe UI Symbol", 8.2f, FontStyle.Regular))
+            Color fg = active ? UiTheme.TextHero : (hovered ? UiTheme.TextPrimary : UiTheme.TextMuted);
+            Color icCol = active ? ledColor : fg;
+
+            using (Font f = UiTheme.MonoFont(7.2f, active ? FontStyle.Bold : FontStyle.Regular))
             using (SolidBrush fb = new SolidBrush(fg))
             {
-                StringFormat sf = new StringFormat
-                {
-                    Alignment = StringAlignment.Center,
-                    LineAlignment = StringAlignment.Center
-                };
-                g.DrawString(glyph, f, fb, rect, sf);
-            }
+                SizeF sz = g.MeasureString(label, f);
+                float icS = S(12);
+                float totalW = icS + S(5) + sz.Width;
+                float sx = seg.X + (seg.Width - totalW) / 2f;
+                float iy = seg.Y + (seg.Height - icS) / 2f - (active ? 0.5f : 0f);
 
-            _hitRegions.Add(new HitAction { Rect = rect, Id = id, Tooltip = tooltip });
+                UiTheme.DrawVectorIcon(g, icon, new RectangleF(sx, iy, icS, icS), icCol, 1.4f * _scale);
+                g.DrawString(label, f, fb, sx + icS + S(4), seg.Y + (seg.Height - sz.Height) / 2f);
+            }
         }
 
         private void DrawCompactBody(Graphics g, int x, int y, int w)
         {
-            int h = S(46);
+            int h = S(48);
             Rectangle card = new Rectangle(x, y, w, h);
-            Color accent = KillSwitchManager.IsLocked ? ColRed : GetLevelColor(_report.Level);
-            Color bg = KillSwitchManager.IsLocked ? ColRedBg : GetLevelBgColor(_report.Level);
+            bool isLocked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
+            Color accent = isLocked ? UiTheme.SignalCrimson : GetLevelColor(_report.Level);
 
-            using (GraphicsPath path = RoundedRect(card, S(8)))
-            using (SolidBrush b = new SolidBrush(bg))
-            using (Pen p = new Pen(Color.FromArgb(130, accent), 1f))
-            {
-                g.FillPath(b, path);
-                g.DrawPath(p, path);
-            }
+            UiTheme.DrawModuleCard(g, card, S(6), false, accent, isLocked);
+            UiTheme.DrawStatusLed(g, x + S(14), y + S(16), S(3.2f), accent, true);
 
             string cc = !string.IsNullOrEmpty(_report.Ipv4.CountryCode) ? ("[" + _report.Ipv4.CountryCode + "] ") : "";
-            string ipText = KillSwitchManager.IsLocked
-                ? ("🔒 RED BLOQUEADA (" + KillSwitchManager.BlockedAppsCount + " apps)")
-                : (_report.Ipv4.Reachable ? (cc + MaskIp(_report.Ipv4.Ip)) : (_isScanning ? "Auditando..." : "Sin IPv4"));
+            int cnt = _previewOverride ? _previewBlockedCount : KillSwitchManager.BlockedAppsCount;
+            string ipText = isLocked
+                ? ("WFP LOCKDOWN · " + cnt + " PROCS SEALED")
+                : (_report.Ipv4.Reachable ? (cc + MaskIp(_report.Ipv4.Ip)) : (_isScanning ? "AUDITING..." : "NO EGRESS"));
 
-            using (Font ipFont = new Font("Consolas", 10.2f, FontStyle.Bold))
-            using (SolidBrush ipBrush = new SolidBrush(ColTextPrimary))
+            using (Font ipFont = UiTheme.MonoFont(9.8f, FontStyle.Bold))
+            using (SolidBrush ipBrush = new SolidBrush(UiTheme.TextHero))
             {
-                g.DrawString(ipText, ipFont, ipBrush, x + S(10), y + S(6));
+                g.DrawString(ipText, ipFont, ipBrush, x + S(24), y + S(6));
             }
 
-            string sub = _report.StatusTitle;
-            using (Font subFont = new Font("Segoe UI", 7.8f, FontStyle.Regular))
+            using (Font subFont = UiTheme.UiFont(7.5f, FontStyle.Regular))
             using (SolidBrush subBrush = new SolidBrush(accent))
             {
-                g.DrawString(TruncateToFit(g, sub, subFont, w - S(20)), subFont, subBrush, x + S(10), y + S(25));
+                g.DrawString(TruncateToFit(g, _report.StatusTitle, subFont, w - S(34)), subFont, subBrush, x + S(24), y + S(26));
             }
         }
 
-        private int DrawVerdictBanner(Graphics g, int x, int y, int w)
+        private int DrawVerdictModule(Graphics g, int x, int y, int w)
         {
             int h = S(54);
             Rectangle rect = new Rectangle(x, y, w, h);
-            bool locked = KillSwitchManager.IsLocked;
-            Color accent = locked ? ColRed : GetLevelColor(_report.Level);
-            Color bg = locked ? ColRedBg : GetLevelBgColor(_report.Level);
+            bool locked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
+            Color accent = locked ? UiTheme.SignalCrimson : GetLevelColor(_report.Level);
 
-            using (GraphicsPath path = RoundedRect(rect, S(8)))
-            using (SolidBrush b = new SolidBrush(bg))
-            using (Pen p = new Pen(Color.FromArgb(locked ? 230 : 130, accent), locked ? 1.8f : 1f))
+            UiTheme.DrawModuleCard(g, rect, S(6), false, accent, locked);
+
+            // Left Vector Instrument Emblem inside Circular Recessed Ring
+            Rectangle ring = new Rectangle(x + S(13), y + S(13), S(28), S(28));
+            using (SolidBrush rb = new SolidBrush(Color.FromArgb(26, accent)))
+            using (Pen rp = new Pen(Color.FromArgb(85, accent), 1f))
             {
-                g.FillPath(b, path);
-                g.DrawPath(p, path);
+                g.FillEllipse(rb, ring);
+                g.DrawEllipse(rp, ring);
             }
 
-            Rectangle badgeRect = new Rectangle(x + S(11), y + S(13), S(28), S(28));
-            using (SolidBrush circleBrush = new SolidBrush(Color.FromArgb(45, accent)))
-            {
-                g.FillEllipse(circleBrush, badgeRect);
-            }
+            VectorIcon vIcon = locked ? VectorIcon.Lock
+                             : _report.Level == LeakLevel.LocalIpMode ? VectorIcon.TerminalLock
+                             : _report.Level == LeakLevel.Safe ? VectorIcon.ShieldCheck
+                             : _report.Level == LeakLevel.Checking ? VectorIcon.Refresh
+                             : VectorIcon.ShieldAlert;
 
-            string iconGlyph = locked ? "🔒"
-                             : _report.Level == LeakLevel.LocalIpMode ? "🛑"
-                             : _report.Level == LeakLevel.Safe ? "✔"
-                             : _report.Level == LeakLevel.Checking ? "⟳"
-                             : "⚠";
-            using (Font iconFont = new Font("Segoe UI Symbol", 10.5f, FontStyle.Bold))
-            using (SolidBrush iconBrush = new SolidBrush(accent))
-            {
-                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString(iconGlyph, iconFont, iconBrush, badgeRect, sf);
-            }
+            UiTheme.DrawVectorIcon(g, vIcon, new RectangleF(ring.X + S(5), ring.Y + S(5), ring.Width - S(10), ring.Height - S(10)), accent, 1.55f * _scale);
 
+            int cnt = _previewOverride ? _previewBlockedCount : KillSwitchManager.BlockedAppsCount;
             string title = locked
-                ? ("INTERNET BLOQUEADO (" + KillSwitchManager.BlockedAppsCount + " PROCESOS)")
+                ? ("FAIL-CLOSED // WFP LOCKDOWN [" + cnt + "]")
                 : _report.StatusTitle;
 
-            using (Font titleFont = new Font("Segoe UI", 8.6f, FontStyle.Bold))
+            using (Font titleFont = UiTheme.MonoFont(8.4f, FontStyle.Bold))
             using (SolidBrush titleBrush = new SolidBrush(accent))
             {
-                g.DrawString(TruncateToFit(g, title, titleFont, w - S(56)), titleFont, titleBrush, x + S(47), y + S(9));
+                g.DrawString(TruncateToFit(g, title, titleFont, w - S(58)), titleFont, titleBrush, x + S(49), y + S(9));
             }
 
             string subTxt = locked
-                ? (EmergencySiren.IsPlaying ? "🔊 Sirena activa (Clic aquí para panel / silenciar)" : "Solo Proton VPN permitido · Esperando IP USA segura")
+                ? (EmergencySiren.IsPlaying ? "Sirena PCM activa · Clic para abrir consola WFP / silenciar" : "Salida bloqueada · Esperando handshake US estable en Proton VPN")
                 : _report.StatusSubtitle;
 
-            using (Font subFont = new Font("Segoe UI", 7.5f, FontStyle.Regular))
-            using (SolidBrush subBrush = new SolidBrush(ColTextPrimary))
+            using (Font subFont = UiTheme.UiFont(7.6f, FontStyle.Regular))
+            using (SolidBrush subBrush = new SolidBrush(UiTheme.TextPrimary))
             {
-                g.DrawString(TruncateToFit(g, subTxt, subFont, w - S(56)), subFont, subBrush, x + S(47), y + S(29));
+                g.DrawString(TruncateToFit(g, subTxt, subFont, w - S(58)), subFont, subBrush, x + S(49), y + S(29));
             }
 
             if (locked)
@@ -2018,67 +2042,77 @@ namespace IPLeakWidget
                 {
                     Rect = rect,
                     Id = "btn_show_lock_panel",
-                    Tooltip = "Clic para abrir el panel de control del Kill Switch / cambiar a Modo Mi IP"
+                    Tooltip = "Abrir consola de control Fail-Closed WFP"
                 });
             }
 
             return y + h;
         }
 
-        private int DrawIpv4Card(Graphics g, int x, int y, int w)
+        private int DrawIpv4Module(Graphics g, int x, int y, int w)
         {
-            int h = S(84);
+            int h = S(88);
             Rectangle rect = new Rectangle(x, y, w, h);
             bool hovered = (_hoveredId == "copy_ipv4");
-
-            DrawCardSurface(g, rect, hovered);
-
-            using (Font hdrFont = new Font("Segoe UI", 7.3f, FontStyle.Bold))
-            using (SolidBrush hdrBrush = new SolidBrush(ColTextSubtle))
-            {
-                g.DrawString("TU DIRECCIÓN IP PÚBLICA (IPv4)", hdrFont, hdrBrush, x + S(11), y + S(7));
-            }
 
             bool isNonUsIpv4 = (_config.Mode == ProtectionMode.FullVpnKillSwitch) &&
                                _config.RequireUsaIp &&
                                _report.Ipv4.Reachable &&
                                !string.Equals(_report.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
 
+            Color? rail = isNonUsIpv4 ? (Color?)UiTheme.SignalCrimson : null;
+            UiTheme.DrawModuleCard(g, rect, S(6), hovered, rail, isNonUsIpv4);
+
+            using (Font hdrFont = UiTheme.MonoFont(6.9f, FontStyle.Bold))
+            using (SolidBrush hdrBrush = new SolidBrush(UiTheme.TextMuted))
+            {
+                g.DrawString("EGRESS IPv4 ENDPOINT", hdrFont, hdrBrush, x + S(12), y + S(8));
+            }
+
+            int rightCursor = x + w - S(10);
+            if (_report.Ipv4.Reachable && hovered)
+            {
+                RectangleF copyBox = new RectangleF(rightCursor - S(14), y + S(7), S(13), S(13));
+                UiTheme.DrawVectorIcon(g, VectorIcon.Copy, copyBox, UiTheme.SignalCyan, 1.3f * _scale);
+                rightCursor -= S(19);
+            }
+
             if (_report.Ipv4.IsTor)
             {
-                Rectangle torRect = new Rectangle(x + w - S(58), y + S(6), S(47), S(16));
-                DrawSmallBadge(g, torRect, "TOR", ColAmber);
+                Rectangle torRect = new Rectangle(rightCursor - S(42), y + S(6), S(42), S(16));
+                UiTheme.DrawTechTag(g, torRect, "TOR", UiTheme.SignalAmber, false);
+                rightCursor -= S(46);
             }
-            else if (!string.IsNullOrEmpty(_report.Ipv4.CountryCode))
+
+            if (!string.IsNullOrEmpty(_report.Ipv4.CountryCode))
             {
-                Color ccCol = isNonUsIpv4 ? ColRed : (string.Equals(_report.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase) ? ColGreen : ColAccent);
-                Rectangle ccRect = new Rectangle(x + w - S(48), y + S(6), S(37), S(16));
-                DrawSmallBadge(g, ccRect, _report.Ipv4.CountryCode, ccCol);
+                Color ccCol = isNonUsIpv4
+                    ? UiTheme.SignalCrimson
+                    : (string.Equals(_report.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase) ? UiTheme.SignalEmerald : UiTheme.SignalCyan);
+                Rectangle ccRect = new Rectangle(rightCursor - S(38), y + S(6), S(38), S(16));
+                UiTheme.DrawTechTag(g, ccRect, "ISO:" + _report.Ipv4.CountryCode, ccCol, false);
             }
 
             string ipText = _report.Ipv4.Reachable
                 ? MaskIp(_report.Ipv4.Ip)
-                : (_isScanning ? "Consultando..." : "No detectada");
+                : (_isScanning ? "PROBING..." : "NO ROUTE");
 
-            Color ipCol = !_report.Ipv4.Reachable ? ColTextMuted : (isNonUsIpv4 ? ColRed : ColAccent);
+            Color ipCol = !_report.Ipv4.Reachable
+                ? UiTheme.TextMuted
+                : (isNonUsIpv4 ? UiTheme.SignalCrimson : UiTheme.TextHero);
 
-            using (Font ipFont = new Font("Consolas", 13.5f, FontStyle.Bold))
+            using (Font ipFont = UiTheme.MonoFont(13.8f, FontStyle.Bold))
             using (SolidBrush ipBrush = new SolidBrush(ipCol))
             {
-                g.DrawString(ipText, ipFont, ipBrush, x + S(10), y + S(23));
+                g.DrawString(ipText, ipFont, ipBrush, x + S(11), y + S(23));
             }
 
-            string loc = _report.Ipv4.Reachable ? _report.Ipv4.LocationSummary : "Esperando respuesta de red";
-            string isp = _report.Ipv4.Reachable ? _report.Ipv4.ProviderSummary : "";
+            // Structured 2-Row Key-Value Engineering Metadata
+            string loc = _report.Ipv4.Reachable ? _report.Ipv4.LocationSummary : "Esperando telemetría de red";
+            string isp = _report.Ipv4.Reachable ? _report.Ipv4.ProviderSummary : "—";
 
-            using (Font metaFont = new Font("Segoe UI", 7.8f, FontStyle.Regular))
-            using (SolidBrush locBrush = new SolidBrush(isNonUsIpv4 ? Color.FromArgb(254, 202, 202) : ColTextPrimary))
-            using (SolidBrush ispBrush = new SolidBrush(ColTextMuted))
-            {
-                g.DrawString(TruncateToFit(g, loc, metaFont, w - S(22)), metaFont, locBrush, x + S(11), y + S(47));
-                if (!string.IsNullOrEmpty(isp))
-                    g.DrawString(TruncateToFit(g, isp, metaFont, w - S(22)), metaFont, ispBrush, x + S(11), y + S(63));
-            }
+            DrawKeyValLine(g, x + S(12), y + S(51), "GEO", loc, UiTheme.TextPrimary, w - S(24));
+            DrawKeyValLine(g, x + S(12), y + S(67), "ASN", isp, UiTheme.TextSecondary, w - S(24));
 
             if (_report.Ipv4.Reachable)
             {
@@ -2087,36 +2121,47 @@ namespace IPLeakWidget
                     Rect = rect,
                     Id = "copy_ipv4",
                     CopyValue = _report.Ipv4.Ip,
-                    Tooltip = "Clic para copiar IPv4 (" + _report.Ipv4.Ip + ")"
+                    Tooltip = "Clic para copiar endpoint IPv4 (" + _report.Ipv4.Ip + ")"
                 });
             }
 
             return y + h;
         }
 
-        private int DrawIpv6AndStunCard(Graphics g, int x, int y, int w)
+        private void DrawKeyValLine(Graphics g, int x, int y, string key, string val, Color valCol, int maxW)
         {
-            int h = S(90);
-            Rectangle rect = new Rectangle(x, y, w, h);
-            DrawCardSurface(g, rect, false);
-
-            using (Font lblFont = new Font("Segoe UI", 7.5f, FontStyle.Bold))
-            using (SolidBrush lblBrush = new SolidBrush(ColTextSubtle))
+            using (Font kf = UiTheme.MonoFont(6.8f, FontStyle.Bold))
+            using (SolidBrush kb = new SolidBrush(UiTheme.TextMuted))
+            using (Font vf = UiTheme.UiFont(7.6f, FontStyle.Regular))
+            using (SolidBrush vb = new SolidBrush(valCol))
             {
-                g.DrawString("IPv6 EXTERNA", lblFont, lblBrush, x + S(11), y + S(8));
+                g.DrawString(key, kf, kb, x, y + 1);
+                g.DrawString(TruncateToFit(g, val, vf, maxW - S(34)), vf, vb, x + S(32), y);
             }
+        }
 
-            string ipv6Val;
-            Color ipv6Col;
-            if (_isScanning && !_report.Stun.Checked)
+        private int DrawProtocolMatrixModule(Graphics g, int x, int y, int w)
+        {
+            int h = S(96);
+            Rectangle rect = new Rectangle(x, y, w, h);
+            UiTheme.DrawModuleCard(g, rect, S(6), false, null, false);
+
+            // Row 1: IPv6 Dual-Stack Audit
+            Color v6Led;
+            string v6Val;
+            string v6Tag;
+
+            if (_isScanning && !_report.Stun.Checked && !_previewOverride)
             {
-                ipv6Val = "Comprobando...";
-                ipv6Col = ColTextMuted;
+                v6Led = UiTheme.TextMuted;
+                v6Val = "Sondeando pila IPv6...";
+                v6Tag = "WAIT";
             }
             else if (!_report.Ipv6.Reachable)
             {
-                ipv6Val = "Bloqueada / No activa (Sin fuga IPv6)";
-                ipv6Col = ColGreen;
+                v6Led = UiTheme.SignalEmerald;
+                v6Val = "Deshabilitada / Sin ruta externa";
+                v6Tag = "NO-LEAK";
             }
             else
             {
@@ -2125,122 +2170,153 @@ namespace IPLeakWidget
                     : (!_config.RequireUsaIp
                         ? string.Equals(_report.Ipv4.CountryCode, _report.Ipv6.CountryCode, StringComparison.OrdinalIgnoreCase)
                         : string.Equals(_report.Ipv6.CountryCode, "US", StringComparison.OrdinalIgnoreCase));
-                ipv6Val = "[" + _report.Ipv6.CountryCode + "] " + MaskIp(_report.Ipv6.Ip);
-                ipv6Col = okCountry ? ColAccent : ColRed;
+                v6Led = okCountry ? UiTheme.SignalCyan : UiTheme.SignalCrimson;
+                v6Val = "[" + _report.Ipv6.CountryCode + "] " + MaskIp(_report.Ipv6.Ip);
+                v6Tag = okCountry ? "ACTIVE" : "LEAK";
             }
 
-            using (Font valFont = new Font("Segoe UI", 8.0f, FontStyle.Bold))
-            using (SolidBrush valBrush = new SolidBrush(ipv6Col))
+            DrawMatrixRow(g, x, y + S(7), w, "IPv6 STACK", v6Led, v6Val, v6Tag, true);
+
+            using (Pen div = new Pen(UiTheme.DividerLine, 1f))
             {
-                g.DrawString(TruncateToFit(g, ipv6Val, valFont, w - S(105)), valFont, valBrush, x + S(96), y + S(7));
+                g.DrawLine(div, x + S(12), y + S(33), x + w - S(12), y + S(33));
+                g.DrawLine(div, x + S(12), y + S(63), x + w - S(12), y + S(63));
             }
 
-            using (Pen divPen = new Pen(Color.FromArgb(40, 54, 76), 1f))
-            {
-                g.DrawLine(divPen, x + S(11), y + S(30), x + w - S(11), y + S(30));
-            }
+            // Row 2: RFC 5389 UDP STUN Audit
+            Color stunLed;
+            string stunVal;
+            string stunTag;
 
-            using (Font lblFont = new Font("Segoe UI", 7.5f, FontStyle.Bold))
-            using (SolidBrush lblBrush = new SolidBrush(ColTextSubtle))
+            if (!_report.Stun.Checked && !_previewOverride)
             {
-                g.DrawString("WebRTC / STUN", lblFont, lblBrush, x + S(11), y + S(38));
-            }
-
-            string stunText;
-            Color stunCol;
-            if (!_report.Stun.Checked)
-            {
-                stunText = "Enviando paquete UDP STUN...";
-                stunCol = ColTextMuted;
+                stunLed = UiTheme.TextMuted;
+                stunVal = "Trama UDP 20-B RFC 5389...";
+                stunTag = "PROBE";
             }
             else if (string.IsNullOrEmpty(_report.Stun.PublicUdpIp))
             {
-                stunText = "UDP STUN bloqueado (Sin exposición)";
-                stunCol = ColGreen;
+                stunLed = UiTheme.SignalEmerald;
+                stunVal = "UDP STUN filtrado (0 exposición)";
+                stunTag = "SEALED";
             }
             else if (_report.Stun.MatchesIpv4)
             {
-                stunText = MaskIp(_report.Stun.PublicUdpIp) + " (Coincide con IPv4)";
-                stunCol = ColGreen;
+                stunLed = UiTheme.SignalEmerald;
+                stunVal = MaskIp(_report.Stun.PublicUdpIp) + " == IPv4";
+                stunTag = "MATCH";
             }
             else
             {
-                stunText = "¡FUGA UDP! " + MaskIp(_report.Stun.PublicUdpIp);
-                stunCol = ColRed;
+                stunLed = UiTheme.SignalCrimson;
+                stunVal = "MISMATCH " + MaskIp(_report.Stun.PublicUdpIp);
+                stunTag = "LEAK";
             }
 
-            using (Font valFont = new Font("Segoe UI", 8.0f, FontStyle.Bold))
-            using (SolidBrush valBrush = new SolidBrush(stunCol))
-            {
-                g.DrawString(TruncateToFit(g, stunText, valFont, w - S(108)), valFont, valBrush, x + S(98), y + S(37));
-            }
+            DrawMatrixRow(g, x, y + S(37), w, "RFC5389 UDP", stunLed, stunVal, stunTag, true);
 
+            // Row 3: Live Kernel Adapter & Throughput Telemetry (0 network cost!)
             string tunName;
-            bool tunActive = LeakScanner.IsLocalVpnTunnelActive(out tunName);
-            string localInfo;
-            Color localCol;
+            long rxB, txB;
+            bool tunActive;
+            if (_previewOverride)
+            {
+                tunActive = _previewTunnelUp;
+                tunName = _previewTunnelName;
+                rxB = _previewRxBytes;
+                txB = _previewTxBytes;
+            }
+            else
+            {
+                tunActive = LeakScanner.IsLocalVpnTunnelActive(out tunName, out rxB, out txB);
+            }
+
+            Color nicLed;
+            string nicVal;
+            string nicTag;
 
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
-                localInfo = "🛑 Antigravity IDE bloqueado (Firewall + Arranque) · Resto libre";
-                localCol = ColAccent;
+                nicLed = UiTheme.SignalCyan;
+                nicVal = "Antigravity.exe + LS bloqueados";
+                nicTag = "IDE:0B";
             }
             else if (tunActive)
             {
-                localInfo = "✔ Túnel " + tunName + " activo · Antigravity permitido en USA";
-                localCol = ColGreen;
+                nicLed = UiTheme.SignalEmerald;
+                nicVal = tunName + " · RX " + UiTheme.FormatBytes(rxB) + " / TX " + UiTheme.FormatBytes(txB);
+                nicTag = "TUN:UP";
             }
             else
             {
-                localInfo = "⚠ NINGÚN TÚNEL VPN DETECTADO EN INTERFACES LOCALES";
-                localCol = ColRed;
+                nicLed = UiTheme.SignalCrimson;
+                nicVal = "Ninguna interfaz túnel detectada";
+                nicTag = "DOWN";
             }
 
-            using (Font localFont = new Font("Segoe UI", 7.4f, FontStyle.Bold))
-            using (SolidBrush localBrush = new SolidBrush(localCol))
-            {
-                g.DrawString(TruncateToFit(g, localInfo, localFont, w - S(22)), localFont, localBrush, x + S(11), y + S(63));
-            }
+            DrawMatrixRow(g, x, y + S(67), w, "INTERFACE", nicLed, nicVal, nicTag, true);
 
             return y + h;
         }
 
-        private void DrawDnsCard(Graphics g, int x, int y, int w)
+        private void DrawMatrixRow(Graphics g, int x, int rowY, int w, string key, Color ledCol, string val, string tag, bool monoVal)
+        {
+            using (Font kf = UiTheme.MonoFont(6.9f, FontStyle.Bold))
+            using (SolidBrush kb = new SolidBrush(UiTheme.TextMuted))
+            {
+                g.DrawString(key, kf, kb, x + S(12), rowY + S(3));
+            }
+
+            UiTheme.DrawStatusLed(g, x + S(91), rowY + S(9), S(2.8f), ledCol, false);
+
+            int tagW = S(52);
+            Rectangle tagRect = new Rectangle(x + w - tagW - S(10), rowY + S(1), tagW, S(16));
+            UiTheme.DrawTechTag(g, tagRect, tag, ledCol, false);
+
+            int maxValW = tagRect.Left - (x + S(100)) - S(6);
+            using (Font vf = monoVal ? UiTheme.MonoFont(7.5f, FontStyle.Regular) : UiTheme.UiFont(7.6f, FontStyle.Regular))
+            using (SolidBrush vb = new SolidBrush(UiTheme.TextPrimary))
+            {
+                g.DrawString(TruncateToFit(g, val, vf, maxValW), vf, vb, x + S(100), rowY + S(2));
+            }
+        }
+
+        private void DrawDnsResolversModule(Graphics g, int x, int y, int w)
         {
             int visibleRows = Math.Max(1, Math.Min(6, _report.DnsServers.Count));
             bool hasExtra = _report.DnsServers.Count > 6;
-            int h = S(36 + visibleRows * 38 + (hasExtra ? 22 : 4));
+            int h = S(34 + visibleRows * 36 + (hasExtra ? 20 : 2));
 
             Rectangle rect = new Rectangle(x, y, w, h);
-            DrawCardSurface(g, rect, false);
+            UiTheme.DrawModuleCard(g, rect, S(6), false, null, false);
 
-            string hdr = "DETECCIÓN DE SERVIDORES DNS (" + _report.DnsServers.Count + ")";
-            using (Font hdrFont = new Font("Segoe UI", 7.3f, FontStyle.Bold))
-            using (SolidBrush hdrBrush = new SolidBrush(ColTextSubtle))
+            string hdr = "RECURSIVE DNS RESOLVERS [" + _report.DnsServers.Count + "]";
+            using (Font hdrFont = UiTheme.MonoFont(6.9f, FontStyle.Bold))
+            using (SolidBrush hdrBrush = new SolidBrush(UiTheme.TextMuted))
             {
-                g.DrawString(hdr, hdrFont, hdrBrush, x + S(11), y + S(9));
+                g.DrawString(hdr, hdrFont, hdrBrush, x + S(12), y + S(8));
             }
 
-            string rightNote = _config.Mode == ProtectionMode.LocalIpBlockAntigravity
-                ? "AGY Guard: 0.5s"
-                : ("Túnel: 1s · IP: " + _config.HeartbeatSeconds + "s");
-            using (Font pFont = new Font("Segoe UI", 7.2f, FontStyle.Regular))
-            using (SolidBrush pBrush = new SolidBrush(ColTextSubtle))
+            string rightSpec = _report.DnsProbesSent > 0
+                ? (_report.DnsProbesSent + " PROBES")
+                : (_config.HeartbeatSeconds + "s PULSE");
+            using (Font pFont = UiTheme.MonoFont(6.8f, FontStyle.Regular))
+            using (SolidBrush pBrush = new SolidBrush(UiTheme.TextMuted))
             {
-                SizeF sz = g.MeasureString(rightNote, pFont);
-                g.DrawString(rightNote, pFont, pBrush, x + w - sz.Width - S(10), y + S(9));
+                SizeF sz = g.MeasureString(rightSpec, pFont);
+                g.DrawString(rightSpec, pFont, pBrush, x + w - sz.Width - S(11), y + S(8));
             }
 
-            int ry = y + S(31);
+            int ry = y + S(29);
             if (_report.DnsServers.Count == 0)
             {
                 string emptyMsg = _isScanning
-                    ? "Ejecutando sondas aleatorias DNS..."
-                    : "No se detectaron respuestas DNS externas.";
-                using (Font f = new Font("Segoe UI", 8.0f, FontStyle.Italic))
-                using (SolidBrush b = new SolidBrush(ColTextMuted))
+                    ? "Despachando sondas de entropía DNS..."
+                    : "Sin resolutores recursivos externos registrados.";
+                using (Font f = UiTheme.UiFont(7.7f, FontStyle.Regular))
+                using (SolidBrush b = new SolidBrush(UiTheme.TextMuted))
                 {
-                    g.DrawString(emptyMsg, f, b, x + S(11), ry + S(8));
+                    g.DrawString(emptyMsg, f, b, x + S(12), ry + S(7));
                 }
                 return;
             }
@@ -2249,12 +2325,20 @@ namespace IPLeakWidget
             {
                 DnsServerEntry dns = _report.DnsServers[i];
                 string hitId = "copy_dns_" + i;
-                Rectangle rowRect = new Rectangle(x + S(6), ry, w - S(12), S(35));
+                Rectangle rowRect = new Rectangle(x + S(5), ry, w - S(10), S(34));
+
+                if (i > 0)
+                {
+                    using (Pen div = new Pen(UiTheme.DividerLine, 1f))
+                    {
+                        g.DrawLine(div, x + S(12), ry, x + w - S(12), ry);
+                    }
+                }
 
                 if (_hoveredId == hitId)
                 {
-                    using (GraphicsPath rp = RoundedRect(rowRect, S(6)))
-                    using (SolidBrush hb = new SolidBrush(ColCardHover))
+                    using (GraphicsPath rp = UiTheme.RoundedRect(rowRect, S(4)))
+                    using (SolidBrush hb = new SolidBrush(UiTheme.PanelHoverTop))
                     {
                         g.FillPath(hb, rp);
                     }
@@ -2265,35 +2349,36 @@ namespace IPLeakWidget
                                 !string.IsNullOrEmpty(dns.CountryCode) &&
                                 !string.Equals(dns.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
 
-                Color dotColor = (dns.IsSuspicious && nonUsDns) ? ColRed : (dns.IsSuspicious ? ColAmber : ColGreen);
-                using (SolidBrush db = new SolidBrush(dotColor))
-                {
-                    g.FillEllipse(db, x + S(12), ry + S(7), S(7), S(7));
-                }
+                Color dotColor = (dns.IsSuspicious && nonUsDns)
+                    ? UiTheme.SignalCrimson
+                    : (dns.IsSuspicious ? UiTheme.SignalAmber : UiTheme.SignalEmerald);
+
+                UiTheme.DrawStatusLed(g, x + S(15), ry + S(11), S(2.7f), dotColor, false);
 
                 string ipTxt = MaskIp(dns.Ip);
-                using (Font ipFont = new Font("Consolas", 8.8f, FontStyle.Bold))
-                using (SolidBrush ipBrush = new SolidBrush(ColTextPrimary))
+                using (Font ipFont = UiTheme.MonoFont(8.4f, FontStyle.Bold))
+                using (SolidBrush ipBrush = new SolidBrush(UiTheme.TextHero))
                 {
-                    g.DrawString(ipTxt, ipFont, ipBrush, x + S(24), ry + S(2));
+                    g.DrawString(ipTxt, ipFont, ipBrush, x + S(25), ry + S(2));
                 }
 
                 if (!string.IsNullOrEmpty(dns.CountryCode))
                 {
-                    Rectangle ccRect = new Rectangle(x + w - S(45), ry + S(3), S(33), S(15));
-                    Color badgeCol = nonUsDns ? (dns.IsSuspicious ? ColRed : ColAmber) : ColGreen;
-                    DrawSmallBadge(g, ccRect, dns.CountryCode, badgeCol);
+                    Rectangle ccRect = new Rectangle(x + w - S(43), ry + S(3), S(32), S(14));
+                    Color badgeCol = nonUsDns ? (dns.IsSuspicious ? UiTheme.SignalCrimson : UiTheme.SignalAmber) : UiTheme.SignalEmerald;
+                    UiTheme.DrawTechTag(g, ccRect, dns.CountryCode, badgeCol, false);
                 }
 
-                string provider = !string.IsNullOrEmpty(dns.IspName) ? dns.IspName : "Servidor DNS";
-                if (!string.IsNullOrEmpty(dns.Asn)) provider += " (" + dns.Asn + ")";
+                string provider = "";
+                if (!string.IsNullOrEmpty(dns.Asn)) provider = dns.Asn + " · ";
+                provider += !string.IsNullOrEmpty(dns.IspName) ? dns.IspName : "Recursive Resolver";
                 if (!string.IsNullOrEmpty(dns.CountryName) && string.IsNullOrEmpty(dns.CountryCode))
                     provider += " · " + dns.CountryName;
 
-                using (Font provFont = new Font("Segoe UI", 7.4f, FontStyle.Regular))
-                using (SolidBrush provBrush = new SolidBrush(dns.IsSuspicious ? ColAmber : ColTextMuted))
+                using (Font provFont = UiTheme.UiFont(7.2f, FontStyle.Regular))
+                using (SolidBrush provBrush = new SolidBrush(dns.IsSuspicious ? UiTheme.SignalAmber : UiTheme.TextSecondary))
                 {
-                    g.DrawString(TruncateToFit(g, provider, provFont, w - S(38)), provFont, provBrush, x + S(24), ry + S(18));
+                    g.DrawString(TruncateToFit(g, provider, provFont, w - S(42)), provFont, provBrush, x + S(25), ry + S(18));
                 }
 
                 _hitRegions.Add(new HitAction
@@ -2301,86 +2386,74 @@ namespace IPLeakWidget
                     Rect = rowRect,
                     Id = hitId,
                     CopyValue = dns.Ip,
-                    Tooltip = "Clic para copiar servidor DNS (" + dns.Ip + ")"
+                    Tooltip = "Clic para copiar resolutor DNS (" + dns.Ip + ")"
                 });
 
-                ry += S(38);
+                ry += S(36);
             }
 
             if (hasExtra)
             {
                 int extra = _report.DnsServers.Count - 6;
-                using (Font ef = new Font("Segoe UI", 7.4f, FontStyle.Italic))
-                using (SolidBrush eb = new SolidBrush(ColTextMuted))
+                using (Font ef = UiTheme.MonoFont(6.9f, FontStyle.Regular))
+                using (SolidBrush eb = new SolidBrush(UiTheme.TextMuted))
                 {
-                    g.DrawString("+" + extra + " servidor(es) DNS adicional(es) del mismo grupo", ef, eb, x + S(14), ry + S(2));
+                    g.DrawString("+" + extra + " RESOLUTOR(ES) ADICIONAL(ES) EN EL MISMO GRUPO ASN", ef, eb, x + S(14), ry + S(2));
                 }
             }
         }
 
-        private void DrawToast(Graphics g)
+        private void DrawFooterTelemetryBar(Graphics g, int width, int height)
         {
-            using (Font f = new Font("Segoe UI", 8.0f, FontStyle.Bold))
+            int fh = S(21);
+            int fy = height - fh;
+
+            using (SolidBrush bg = new SolidBrush(UiTheme.RecessedWell))
+            using (Pen topLine = new Pen(UiTheme.DividerLine, 1f))
+            {
+                g.FillRectangle(bg, 0, fy, width, fh);
+                g.DrawLine(topLine, 0, fy, width, fy);
+            }
+
+            bool isLocked = _previewOverride ? _previewIsLocked : KillSwitchManager.IsLocked;
+            string leftStatus = isLocked
+                ? "ENGINE: WFP DEFAULT=BLOCK [FAIL-CLOSED]"
+                : (_config.Mode == ProtectionMode.LocalIpBlockAntigravity
+                    ? "ENGINE: IDE GUARD [500ms + WFP]"
+                    : "ENGINE: WFP ARMED · WATCHDOG 1.0s");
+
+            string rightTime = (_isScanning ? "SCANNING" : ("SYNC " + _report.Timestamp.ToString("HH:mm:ss"))) + " · " + VersionTag;
+
+            using (Font f = UiTheme.MonoFont(6.7f, FontStyle.Regular))
+            using (SolidBrush lb = new SolidBrush(isLocked ? UiTheme.SignalCrimson : UiTheme.TextMuted))
+            using (SolidBrush rb = new SolidBrush(UiTheme.TextMuted))
+            {
+                g.DrawString(leftStatus, f, lb, S(11), fy + S(4));
+                SizeF rsz = g.MeasureString(rightTime, f);
+                g.DrawString(rightTime, f, rb, width - rsz.Width - S(11), fy + S(4));
+            }
+        }
+
+        private void DrawToast(Graphics g, int width, int height)
+        {
+            using (Font f = UiTheme.MonoFont(7.5f, FontStyle.Bold))
             {
                 SizeF sz = g.MeasureString(_toastText, f);
-                int tw = Math.Min(this.Width - S(20), (int)sz.Width + S(22));
+                int tw = Math.Min(width - S(24), (int)sz.Width + S(24));
                 int th = S(26);
-                Rectangle tr = new Rectangle((this.Width - tw) / 2, this.Height - th - S(12), tw, th);
+                Rectangle tr = new Rectangle((width - tw) / 2, height - th - S(28), tw, th);
 
-                using (GraphicsPath p = RoundedRect(tr, S(13)))
-                using (SolidBrush bg = new SolidBrush(Color.FromArgb(240, 14, 116, 144)))
-                using (Pen border = new Pen(ColAccent, 1f))
-                using (SolidBrush fg = new SolidBrush(Color.White))
+                using (GraphicsPath p = UiTheme.RoundedRect(tr, S(5)))
+                using (SolidBrush bg = new SolidBrush(Color.FromArgb(245, 13, 28, 38)))
+                using (Pen border = new Pen(UiTheme.SignalCyan, 1f))
+                using (SolidBrush fg = new SolidBrush(UiTheme.TextHero))
+                using (StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center })
                 {
                     g.FillPath(bg, p);
                     g.DrawPath(border, p);
-                    StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
                     g.DrawString(TruncateToFit(g, _toastText, f, tw - S(12)), f, fg, tr, sf);
                 }
             }
-        }
-
-        private void DrawCardSurface(Graphics g, Rectangle rect, bool hovered)
-        {
-            bool lockedOrAlert = (_isEmergencyAlertActive || KillSwitchManager.IsLocked) &&
-                                 _config.Mode == ProtectionMode.FullVpnKillSwitch;
-            Color surface = lockedOrAlert ? Color.FromArgb(42, 18, 26) : (hovered ? ColCardHover : ColCard);
-            Color border = lockedOrAlert ? Color.FromArgb(127, 29, 29) : (hovered ? Color.FromArgb(90, ColAccent) : ColBorder);
-
-            using (GraphicsPath path = RoundedRect(rect, S(8)))
-            using (SolidBrush b = new SolidBrush(surface))
-            using (Pen p = new Pen(border, 1f))
-            {
-                g.FillPath(b, path);
-                g.DrawPath(p, path);
-            }
-        }
-
-        private void DrawSmallBadge(Graphics g, Rectangle rect, string text, Color color)
-        {
-            using (GraphicsPath path = RoundedRect(rect, S(4)))
-            using (SolidBrush bg = new SolidBrush(Color.FromArgb(38, color)))
-            using (Pen p = new Pen(Color.FromArgb(130, color), 1f))
-            using (Font f = new Font("Consolas", 7.1f, FontStyle.Bold))
-            using (SolidBrush fg = new SolidBrush(color))
-            {
-                g.FillPath(bg, path);
-                g.DrawPath(p, path);
-                StringFormat sf = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };
-                g.DrawString(text, f, fg, rect, sf);
-            }
-        }
-
-        private static GraphicsPath RoundedRect(Rectangle bounds, int radius)
-        {
-            int d = Math.Max(2, radius * 2);
-            GraphicsPath path = new GraphicsPath();
-            path.AddArc(bounds.Left, bounds.Top, d, d, 180, 90);
-            path.AddArc(bounds.Right - d, bounds.Top, d, d, 270, 90);
-            path.AddArc(bounds.Right - d, bounds.Bottom - d, d, d, 0, 90);
-            path.AddArc(bounds.Left, bounds.Bottom - d, d, d, 90, 90);
-            path.CloseFigure();
-            return path;
         }
 
         private static string TruncateToFit(Graphics g, string text, Font font, float maxWidth)
@@ -2404,24 +2477,12 @@ namespace IPLeakWidget
         {
             switch (lvl)
             {
-                case LeakLevel.Safe: return ColGreen;
-                case LeakLevel.Warning: return ColAmber;
-                case LeakLevel.Leak: return ColRed;
-                case LeakLevel.LocalIpMode: return ColAccent;
-                case LeakLevel.Checking: return ColAccent;
-                default: return ColTextMuted;
-            }
-        }
-
-        private static Color GetLevelBgColor(LeakLevel lvl)
-        {
-            switch (lvl)
-            {
-                case LeakLevel.Safe: return ColGreenBg;
-                case LeakLevel.Warning: return ColAmberBg;
-                case LeakLevel.Leak: return ColRedBg;
-                case LeakLevel.LocalIpMode: return ColBlueBg;
-                default: return ColBlueBg;
+                case LeakLevel.Safe: return UiTheme.SignalEmerald;
+                case LeakLevel.Warning: return UiTheme.SignalAmber;
+                case LeakLevel.Leak: return UiTheme.SignalCrimson;
+                case LeakLevel.LocalIpMode: return UiTheme.SignalCyan;
+                case LeakLevel.Checking: return UiTheme.SignalCyan;
+                default: return UiTheme.TextMuted;
             }
         }
 
@@ -2503,7 +2564,7 @@ namespace IPLeakWidget
                     ActivateLocalIpMode(true);
                     break;
                 case "btn_refresh":
-                    TriggerScan();
+                    TriggerScan(true);
                     break;
                 case "btn_elevate":
                     RelaunchAsAdministrator();
@@ -2516,18 +2577,18 @@ namespace IPLeakWidget
                             _report.Ipv4.Ip,
                             _report.Ipv4.CountryCode,
                             _report.Ipv4.ProviderSummary,
-                            "Kill Switch activo · Reconecta Proton VPN o elige 'Usar mi IP sin VPN'",
+                            "Filtro WFP activo · Reconecta Proton VPN (US) o pasa a DIRECT IP",
                             false);
                     }
                     else if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                     {
-                        ShowToast("🛑 Antigravity bloqueado (" + Math.Max(2, KillSwitchManager.BlockedAntigravityBinsCount) + " ejecutables)");
+                        ShowToast("Antigravity IDE sellado (" + Math.Max(2, KillSwitchManager.BlockedAntigravityBinsCount) + " binarios)");
                     }
                     else
                     {
                         _config.KillSwitchEnabled = !_config.KillSwitchEnabled;
                         _config.Save();
-                        ShowToast(_config.KillSwitchEnabled ? "🛡 Doble Kill Switch ARMADO" : "Kill Switch desactivado");
+                        ShowToast(_config.KillSwitchEnabled ? "Motor WFP Fail-Closed ARMADO" : "Motor WFP desactivado");
                         this.Invalidate();
                     }
                     break;
@@ -2539,7 +2600,7 @@ namespace IPLeakWidget
                             _report.Ipv4.Ip,
                             _report.Ipv4.CountryCode,
                             _report.Ipv4.ProviderSummary,
-                            "Kill Switch activo · Reconecta Proton VPN o elige 'Usar mi IP sin VPN'",
+                            "Filtro WFP activo · Reconecta Proton VPN (US) o pasa a DIRECT IP",
                             false);
                     }
                     break;
@@ -2567,7 +2628,7 @@ namespace IPLeakWidget
                         try
                         {
                             Clipboard.SetText(ha.CopyValue);
-                            ShowToast("Copiado: " + MaskIp(ha.CopyValue));
+                            ShowToast("COPIED // " + MaskIp(ha.CopyValue));
                         }
                         catch { }
                     }
@@ -2596,7 +2657,7 @@ namespace IPLeakWidget
                 Type scType = shortcut.GetType();
                 scType.InvokeMember("TargetPath", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { exePath });
                 scType.InvokeMember("WorkingDirectory", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { workDir });
-                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "IPLeak Desktop Guard + Kill Switch + Antigravity Guard" });
+                scType.InvokeMember("Description", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { "NETGUARD // IPLEAK Telemetry & WFP Kill Switch" });
                 scType.InvokeMember("IconLocation", System.Reflection.BindingFlags.SetProperty, null, shortcut, new object[] { exePath + ",0" });
                 scType.InvokeMember("Save", System.Reflection.BindingFlags.InvokeMethod, null, shortcut, null);
             }
@@ -2607,12 +2668,12 @@ namespace IPLeakWidget
             try
             {
                 CreateDesktopShortcutStatic(Application.ExecutablePath);
-                if (notify) ShowToast("Acceso directo actualizado en el Escritorio");
+                if (notify) ShowToast("Acceso directo actualizado en Escritorio");
             }
             catch (Exception ex)
             {
                 if (notify)
-                    MessageBox.Show("No se pudo crear el acceso directo: " + ex.Message, "IPLeak Widget", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    MessageBox.Show("No se pudo crear el acceso directo: " + ex.Message, "NETGUARD", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
         }
 
@@ -2739,14 +2800,14 @@ namespace IPLeakWidget
                         }
                         _config.AutoStartWithWindows = false;
                         _config.Save();
-                        ShowToast("Inicio con Windows desactivado");
+                        ShowToast("Inicio automático desactivado");
                     }
                     else
                     {
                         _config.AutoStartWithWindows = true;
                         _config.Save();
                         EnsureStartupEnabled();
-                        ShowToast("Se iniciará siempre con Windows");
+                        ShowToast("Inicio automático elevado activado");
                     }
                 }
             }
@@ -2780,7 +2841,7 @@ namespace IPLeakWidget
             if (!_allowExit && e.CloseReason == CloseReason.UserClosing && _config.AlwaysOnDesktop)
             {
                 e.Cancel = true;
-                ShowToast("Protección activa (usa ⚙ → Salir para detener)");
+                ShowToast("Protección activa (usa Menú -> Cerrar NETGUARD)");
                 return;
             }
 

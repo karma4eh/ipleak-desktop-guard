@@ -12,32 +12,40 @@ Set-Location $root
 New-Item -ItemType Directory -Force -Path "$root\dist" | Out-Null
 Add-Type -AssemblyName System.Drawing
 
-# 1. Generate 64x64 anti-aliased PNG-embedded Windows .ico
+# 1. Generate 64x64 anti-aliased PNG-embedded Windows .ico (Obsidian Tactical Shield)
 $bmp = New-Object System.Drawing.Bitmap(64, 64)
 $g = [System.Drawing.Graphics]::FromImage($bmp)
 $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
 $g.Clear([System.Drawing.Color]::Transparent)
 
-$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 15, 23, 42))
-$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 56, 189, 248), 3.5)
+$bgBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 10, 12, 16))
+$borderPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 38, 46, 60), 2.5)
 $g.FillEllipse($bgBrush, 3, 3, 58, 58)
 $g.DrawEllipse($borderPen, 3, 3, 58, 58)
 
 $pts = [System.Drawing.PointF[]]@(
-    (New-Object System.Drawing.PointF(32, 13)),
-    (New-Object System.Drawing.PointF(48, 19)),
+    (New-Object System.Drawing.PointF(32, 12)),
+    (New-Object System.Drawing.PointF(48, 18)),
     (New-Object System.Drawing.PointF(46, 36)),
-    (New-Object System.Drawing.PointF(32, 50)),
+    (New-Object System.Drawing.PointF(32, 51)),
     (New-Object System.Drawing.PointF(18, 36)),
-    (New-Object System.Drawing.PointF(16, 19))
+    (New-Object System.Drawing.PointF(16, 18))
 )
-$shieldBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(55, 34, 197, 94))
-$shieldPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 34, 197, 94), 2.8)
+$shieldBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(42, 16, 185, 129))
+$shieldPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 16, 185, 129), 2.8)
 $g.FillPolygon($shieldBrush, $pts)
 $g.DrawPolygon($shieldPen, $pts)
 
-$dotBrush = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 56, 189, 248))
-$g.FillEllipse($dotBrush, 26, 25, 12, 12)
+$checkPen = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(255, 248, 250, 252), 3.0)
+$checkPen.StartCap = [System.Drawing.Drawing2D.LineCap]::Round
+$checkPen.EndCap = [System.Drawing.Drawing2D.LineCap]::Round
+$checkPen.LineJoin = [System.Drawing.Drawing2D.LineJoin]::Round
+$checkPts = [System.Drawing.PointF[]]@(
+    (New-Object System.Drawing.PointF(24, 31)),
+    (New-Object System.Drawing.PointF(30, 37)),
+    (New-Object System.Drawing.PointF(41, 25))
+)
+$g.DrawLines($checkPen, $checkPts)
 
 $msPng = New-Object System.IO.MemoryStream
 $bmp.Save($msPng, [System.Drawing.Imaging.ImageFormat]::Png)
