@@ -66,6 +66,18 @@ namespace IPLeakWidget
                 return;
             }
 
+            if (arg0 == "--test-alert-buttons")
+            {
+                using (WidgetForm wf = new WidgetForm(true))
+                {
+                    var lines = wf.RunAlertButtonSelfTest();
+                    bool all = true;
+                    foreach (string l in lines) { Console.WriteLine(l); if (l.StartsWith("[FAIL]")) all = false; }
+                    Console.WriteLine("OVERALL=" + (all ? "ALL_TESTS_PASSED" : "SOME_TESTS_FAILED"));
+                }
+                return;
+            }
+
             if (arg0 == "--install-desktop")
             {
                 WidgetForm.EnsureStartupEnabled();

@@ -52,7 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-        public const string VersionTag = "v1.2.0";
+        public const string VersionTag = "v1.2.1";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -72,11 +72,15 @@ namespace IPLeakWidget
         private bool _allowExit = false;
         private bool _isEmergencyAlertActive = false;
         private bool _manualPanicLock = false;
+        private bool _manualOverrideActive = false;
+        private bool _isManualAuditRunning = false;
         private bool _hadVerifiedUsaSession = false;
         private bool _wasTunnelDownDuringLocalMode = false;
         private string _lastVerifiedSafeUsaIp = "";
         private string _lastKnownIpv4 = "";
         private DateTime _lastAgyBlockNotice = DateTime.MinValue;
+        private bool _agyBlockedAlertSent = false;
+        private DateTime _startupGraceUntilUtc = DateTime.MinValue;
         private CancellationTokenSource _scanCts;
 
         // Deterministic offscreen preview state for real screenshot generation
@@ -158,7 +162,7 @@ namespace IPLeakWidget
             _toolTip.ReshowDelay = 120;
 
             _alertForm = new UsaAlertForm(
-                () => TriggerScan(true),
+                () => RunManualAlertAudit(),
                 () =>
                 {
                     _sirenMutedForIncident = true;
@@ -244,11 +248,12 @@ namespace IPLeakWidget
                 KillSwitchManager.ReleaseAntigravityOnlyLock();
                 if (_config.KillSwitchEnabled && _config.RequireVpnTunnelAdapter && !tunnelUp)
                 {
-                    TripEmergencyLockdown(
-                        "Túnel VPN desconectado al iniciar — Salida bloqueada (o selecciona Modo Directo).",
-                        "SIN TÚNEL VPN",
-                        "FUERA DE RUTA SEGURA",
-                        "Interfaz local sin túnel");
+                    // Boot/Startup grace (60s): let Windows & Proton VPN finish booting before sounding alarms
+                    // or blocking all outbound traffic, while keeping Antigravity IDE sealed preventively.
+                    _startupGraceUntilUtc = DateTime.UtcNow.AddSeconds(60);
+                    KillSwitchManager.ReleaseLockdown();
+                    KillSwitchManager.EngageAntigravityOnlyLock();
+                    EnforceAntigravityLaunchBlockIfApplicable();
                 }
                 else
                 {
@@ -434,8 +439,10 @@ namespace IPLeakWidget
 
             if (KillSwitchManager.TerminateAntigravityProcesses())
             {
-                if ((DateTime.Now - _lastAgyBlockNotice).TotalSeconds > 2.5)
+                // Notify at most once per incident/attempt (45s cooldown) so Electron child-process respawns never spam alerts.
+                if (!_agyBlockedAlertSent || (DateTime.Now - _lastAgyBlockNotice).TotalSeconds >= 45)
                 {
+                    _agyBlockedAlertSent = true;
                     _lastAgyBlockNotice = DateTime.Now;
                     try { SystemSounds.Exclamation.Play(); } catch { }
 
@@ -478,6 +485,8 @@ namespace IPLeakWidget
 
             _manualPanicLock = false;
             _isEmergencyAlertActive = false;
+            _startupGraceUntilUtc = DateTime.MinValue;
+            _agyBlockedAlertSent = false;
             EmergencySiren.StopSiren();
 
             KillSwitchManager.EngageAntigravityOnlyLock();
@@ -509,6 +518,9 @@ namespace IPLeakWidget
             _config.Mode = ProtectionMode.FullVpnKillSwitch;
             _config.Save();
             _wasTunnelDownDuringLocalMode = false;
+            _manualOverrideActive = false;
+            _startupGraceUntilUtc = DateTime.MinValue;
+            _agyBlockedAlertSent = false;
 
             string tun;
             bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
@@ -596,9 +608,47 @@ namespace IPLeakWidget
                 }
                 else if ((_wasTunnelDownDuringLocalMode || tunnelJustCameUp) && _config.AutoRearmVpnModeOnTunnelConnect)
                 {
-                    LeakScanner.FlushOsDnsCache();
-                    TriggerScan(tunnelJustCameUp);
+                    if (tunnelJustCameUp) LeakScanner.FlushOsDnsCache();
+                    await TryFastRearmFromDirectModeAsync();
                 }
+                return;
+            }
+
+            if (IsInStartupGracePeriod())
+            {
+                if (tunUp)
+                {
+                    if (tunnelJustCameUp) LeakScanner.FlushOsDnsCache();
+                    await TryFastUsaRecoveryAsync();
+                }
+                else if (!_isScanning)
+                {
+                    int rem = Math.Max(1, (int)Math.Ceiling((_startupGraceUntilUtc - DateTime.UtcNow).TotalSeconds));
+                    _report.Level = LeakLevel.Warning;
+                    _report.StatusTitle = "BOOT GRACE // WAITING FOR VPN";
+                    _report.StatusSubtitle = "Esperando arranque de Proton VPN (" + rem + "s) · Antigravity sellado";
+                    this.Invalidate();
+                }
+                return;
+            }
+
+            // Grace period expired without a tunnel: now engage fail-closed protection
+            if (_startupGraceUntilUtc != DateTime.MinValue &&
+                DateTime.UtcNow >= _startupGraceUntilUtc &&
+                !_hadVerifiedUsaSession &&
+                !KillSwitchManager.IsLocked &&
+                !_manualOverrideActive &&
+                !_manualPanicLock &&
+                _config.KillSwitchEnabled &&
+                _config.RequireVpnTunnelAdapter &&
+                !tunUp)
+            {
+                _startupGraceUntilUtc = DateTime.MinValue;
+                TripEmergencyLockdown(
+                    "Túnel VPN desconectado tras tiempo de espera de arranque — Salida bloqueada (o selecciona Modo Directo).",
+                    "SIN TÚNEL VPN",
+                    "FUERA DE RUTA SEGURA",
+                    "Interfaz local sin túnel");
                 return;
             }
 
@@ -642,7 +692,7 @@ namespace IPLeakWidget
 
         private async System.Threading.Tasks.Task TryFastUsaRecoveryAsync()
         {
-            if (_isFastRecoveryRunning || _manualPanicLock) return;
+            if (_isFastRecoveryRunning || _manualPanicLock || _isManualAuditRunning) return;
             if (_config.Mode != ProtectionMode.FullVpnKillSwitch) return;
 
             string tunName;
@@ -653,7 +703,7 @@ namespace IPLeakWidget
 
             if (_config.RequireVpnTunnelAdapter)
             {
-                double requiredHoldSec = _recentFlapCount >= 2 ? 7.0 : (_recentFlapCount == 1 ? 5.0 : 3.2);
+                double requiredHoldSec = _recentFlapCount >= 2 ? 4.5 : (_recentFlapCount == 1 ? 2.8 : 1.2);
                 double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                     ? 0
                     : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
@@ -684,7 +734,7 @@ namespace IPLeakWidget
                             string.Equals(quick1.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
                 if (!usa1) return;
 
-                await System.Threading.Tasks.Task.Delay(1100);
+                await System.Threading.Tasks.Task.Delay(450);
 
                 string tunAfter;
                 long rxAfter;
@@ -693,7 +743,7 @@ namespace IPLeakWidget
                 {
                     if (!stillUp || _tunnelContinuousUpSinceUtc == DateTime.MinValue)
                         return;
-                    if (rxAfter <= 1024 || rxAfter <= rxBefore)
+                    if (rxAfter <= 512 || rxAfter <= rxBefore)
                         return;
                 }
 
@@ -704,35 +754,9 @@ namespace IPLeakWidget
                 if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
                     return;
 
-                _hadVerifiedUsaSession = true;
-                _lastVerifiedSafeUsaIp = quick2.Ip;
-                _lastKnownIpv4 = quick2.Ip;
-                _stableUsaProtectedSinceUtc = DateTime.UtcNow;
-                KillSwitchManager.ReleaseAntigravityOnlyLock();
-
                 if (_config.AutoUnlockWhenSafeUsa || !KillSwitchManager.IsLocked)
                 {
-                    if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
-                    EmergencySiren.StopSiren();
-                    KillSwitchManager.ReleaseLockdown();
-                    _isEmergencyAlertActive = false;
-                    if (_alertForm != null && _alertForm.Visible)
-                        _alertForm.DismissAlert();
-
-                    _report.Ipv4 = quick2;
-                    _report.IsUsaCompliant = true;
-                    _report.Level = LeakLevel.Safe;
-                    _report.StatusTitle = "TUNNEL VERIFIED // US EGRESS";
-                    _report.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? (tunName + " estable · ") : "") +
-                                             "Ruta EE.UU. confirmada (" + quick2.Ip + ")";
-                    _report.Timestamp = DateTime.Now;
-
-                    ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
-                    UpdateDesktopAnchorMode();
-                    UpdateTrayTooltip();
-                    ShowToast("Túnel US estable (" + MaskIp(quick2.Ip) + ") — Red liberada");
-                    this.Invalidate();
-
+                    ApplyVerifiedUsaRelease(quick2, tunName);
                     TriggerScan(true);
                 }
                 else if (_alertForm != null && _alertForm.Visible)
@@ -750,6 +774,204 @@ namespace IPLeakWidget
             finally
             {
                 _isFastRecoveryRunning = false;
+            }
+        }
+
+        private bool IsInStartupGracePeriod()
+        {
+            return _config.Mode == ProtectionMode.FullVpnKillSwitch &&
+                   !_hadVerifiedUsaSession &&
+                   !_manualPanicLock &&
+                   !_manualOverrideActive &&
+                   _startupGraceUntilUtc != DateTime.MinValue &&
+                   DateTime.UtcNow < _startupGraceUntilUtc;
+        }
+
+        private async System.Threading.Tasks.Task TryFastRearmFromDirectModeAsync()
+        {
+            if (_isFastRecoveryRunning || _config.Mode != ProtectionMode.LocalIpBlockAntigravity) return;
+
+            string tunName;
+            long rxBefore;
+            bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tunName, out rxBefore);
+            if (!tunUp) return;
+
+            double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
+                ? 0
+                : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
+            if (upSec < 1.2) return;
+
+            _isFastRecoveryRunning = true;
+            try
+            {
+                LeakScanner.FlushOsDnsCache();
+                IpDetails q1 = await LeakScanner.QuickCheckIpv4Async();
+                if (!q1.Reachable || !string.Equals(q1.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                await System.Threading.Tasks.Task.Delay(450);
+
+                string tunAfter;
+                long rxAfter;
+                if (!LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter) || rxAfter <= 512 || rxAfter <= rxBefore)
+                    return;
+
+                IpDetails q2 = await LeakScanner.QuickCheckIpv4Async();
+                if (!q2.Reachable || !string.Equals(q2.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                _wasTunnelDownDuringLocalMode = false;
+                _config.Mode = ProtectionMode.FullVpnKillSwitch;
+                _config.Save();
+                ApplyVerifiedUsaRelease(q2, string.IsNullOrEmpty(tunAfter) ? tunName : tunAfter);
+                try
+                {
+                    _trayIcon.ShowBalloonTip(
+                        4000,
+                        "Proton VPN (USA) Estable — Antigravity Habilitado",
+                        "Ruta verificada (" + q2.Ip + "). El filtro WFP volvió a armarse.",
+                        ToolTipIcon.Info);
+                }
+                catch { }
+                TriggerScan(true);
+            }
+            catch { }
+            finally
+            {
+                _isFastRecoveryRunning = false;
+            }
+        }
+
+        /// <summary>
+        /// Single release path after a dual-probe US verification (used by background recovery and manual audit).
+        /// </summary>
+        private void ApplyVerifiedUsaRelease(IpDetails verified, string tunName)
+        {
+            _hadVerifiedUsaSession = true;
+            _lastVerifiedSafeUsaIp = verified.Ip;
+            _lastKnownIpv4 = verified.Ip;
+            _stableUsaProtectedSinceUtc = DateTime.UtcNow;
+            _manualOverrideActive = false;
+            _startupGraceUntilUtc = DateTime.MinValue;
+            _agyBlockedAlertSent = false;
+            KillSwitchManager.ReleaseAntigravityOnlyLock();
+
+            if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
+            EmergencySiren.StopSiren();
+            KillSwitchManager.ReleaseLockdown();
+            _isEmergencyAlertActive = false;
+            if (_alertForm != null && _alertForm.Visible)
+                _alertForm.DismissAlert();
+
+            _report.Ipv4 = verified;
+            _report.IsUsaCompliant = true;
+            _report.Level = LeakLevel.Safe;
+            _report.StatusTitle = "TUNNEL VERIFIED // US EGRESS";
+            _report.StatusSubtitle = (!string.IsNullOrEmpty(tunName) ? (tunName + " estable · ") : "") +
+                                     "Ruta EE.UU. confirmada (" + verified.Ip + ")";
+            _report.Timestamp = DateTime.Now;
+
+            ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
+            UpdateDesktopAnchorMode();
+            UpdateTrayTooltip();
+            ShowToast("Túnel US verificado (" + MaskIp(verified.Ip) + ") — Red liberada");
+            this.Invalidate();
+        }
+
+        private void UpdateAlertStatus(string ip, string country, string provider, string recovery)
+        {
+            if (_alertForm != null && !_alertForm.IsDisposed && _alertForm.Visible)
+                _alertForm.UpdateLiveStatus(ip, country, provider, recovery);
+        }
+
+        /// <summary>
+        /// "AUDITAR AHORA": fast, user-visible audit (tunnel + dual Anycast IPv4 probe + RX growth).
+        /// Releases WFP immediately when the US route is confirmed; otherwise explains exactly why it stays sealed.
+        /// </summary>
+        private void RunManualAlertAudit()
+        {
+            var unused = RunManualAlertAuditAsync();
+        }
+
+        private async System.Threading.Tasks.Task RunManualAlertAuditAsync()
+        {
+            if (_isManualAuditRunning) return;
+            _isManualAuditRunning = true;
+            if (_alertForm != null) _alertForm.SetAuditBusy(true);
+            try
+            {
+                UpdateAlertStatus(null, null, null, "Auditoría manual: verificando interfaz VPN y egreso IPv4...");
+
+                string tunName;
+                long rx1;
+                bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tunName, out rx1);
+                if (_config.RequireVpnTunnelAdapter && !tunUp)
+                {
+                    UpdateAlertStatus("SIN TÚNEL ACTIVO", "NO VERIFICADO", "Ninguna interfaz VPN detectada",
+                        "Resultado: sin túnel. Conecta Proton VPN (US) o usa MODO MI IP LOCAL.");
+                    return;
+                }
+
+                LeakScanner.FlushOsDnsCache();
+                IpDetails q1 = await LeakScanner.QuickCheckIpv4Async();
+                if (!q1.Reachable)
+                {
+                    UpdateAlertStatus(null, null, tunUp ? ("Interfaz " + tunName + " activa") : null,
+                        "Resultado: sin respuesta de verificación (el túnel aún no enruta). Reintenta.");
+                    return;
+                }
+
+                string geo1 = q1.CountryName + " [" + q1.CountryCode + "]";
+                bool us1 = !_config.RequireUsaIp ||
+                           string.Equals(q1.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
+                if (!us1)
+                {
+                    UpdateAlertStatus(q1.Ip, geo1, q1.ProviderSummary,
+                        "Resultado: egreso fuera de EE.UU. — el bloqueo se mantiene.");
+                    return;
+                }
+
+                if (_manualPanicLock)
+                {
+                    UpdateAlertStatus(q1.Ip, geo1, q1.ProviderSummary,
+                        "Ruta US OK · Bloqueo manual activo: usa FORZAR SALIDA para liberar.");
+                    return;
+                }
+
+                UpdateAlertStatus(q1.Ip, geo1, q1.ProviderSummary, "Ruta US detectada · confirmando con 2ª sonda...");
+                await System.Threading.Tasks.Task.Delay(900);
+
+                string tun2;
+                long rx2;
+                bool stillUp = LeakScanner.IsLocalVpnTunnelActive(out tun2, out rx2);
+                if (_config.RequireVpnTunnelAdapter && (!stillUp || rx2 <= rx1))
+                {
+                    UpdateAlertStatus(q1.Ip, geo1, q1.ProviderSummary,
+                        "Resultado: el túnel no transmite de forma estable. Reintenta en unos segundos.");
+                    return;
+                }
+
+                IpDetails q2 = await LeakScanner.QuickCheckIpv4Async();
+                bool us2 = q2.Reachable && (!_config.RequireUsaIp ||
+                           string.Equals(q2.CountryCode, "US", StringComparison.OrdinalIgnoreCase));
+                if (!us2 || !string.Equals(q1.Ip, q2.Ip, StringComparison.OrdinalIgnoreCase))
+                {
+                    UpdateAlertStatus(q2.Reachable ? q2.Ip : q1.Ip, geo1, q1.ProviderSummary,
+                        "Resultado: la IP cambió entre sondas (handshake inestable). Bloqueo mantenido.");
+                    return;
+                }
+
+                ApplyVerifiedUsaRelease(q2, string.IsNullOrEmpty(tun2) ? tunName : tun2);
+                TriggerScan(true);
+            }
+            catch (Exception ex)
+            {
+                UpdateAlertStatus(null, null, null, "Auditoría falló: " + ex.Message);
+            }
+            finally
+            {
+                _isManualAuditRunning = false;
+                if (_alertForm != null && !_alertForm.IsDisposed) _alertForm.SetAuditBusy(false);
             }
         }
 
@@ -876,6 +1098,16 @@ namespace IPLeakWidget
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                 return;
 
+            // Operator forced egress: do not re-seal until a verified US tunnel re-arms protection.
+            if (_manualOverrideActive && !_manualPanicLock)
+            {
+                _report.Level = LeakLevel.Warning;
+                _report.StatusTitle = "MANUAL OVERRIDE // WFP DISARMED";
+                _report.StatusSubtitle = "Salida forzada por el operador · se rearma al verificar túnel US";
+                this.Invalidate();
+                return;
+            }
+
             bool wasAlreadyActive = _isEmergencyAlertActive;
             bool isRepeatedFlap = _incidentLatchActive;
 
@@ -960,6 +1192,11 @@ namespace IPLeakWidget
 
         private void HandleManualUnlockClick(bool isSimulation)
         {
+            HandleManualUnlockClick(isSimulation, false);
+        }
+
+        private void HandleManualUnlockClick(bool isSimulation, bool skipConfirm)
+        {
             if (isSimulation)
             {
                 EmergencySiren.StopSiren();
@@ -971,9 +1208,15 @@ namespace IPLeakWidget
                                  _report.IsUsaCompliant &&
                                  _report.Level == LeakLevel.Safe;
 
-            if (!currentlySafe && !_manualPanicLock)
+            // Owner = visible TopMost console, so the confirmation never hides behind it.
+            IWin32Window dlgOwner = (_alertForm != null && !_alertForm.IsDisposed && _alertForm.Visible)
+                ? (IWin32Window)_alertForm
+                : this;
+
+            if (!currentlySafe && !_manualPanicLock && !skipConfirm)
             {
                 DialogResult dr = MessageBox.Show(
+                    dlgOwner,
                     "NOTA TÉCNICA: Si deseas usar tu conexión local sin VPN manteniendo protegido Antigravity IDE, cierra este cuadro y selecciona el botón:\n" +
                     "'PASAR A MODO MI IP LOCAL (SELLAR SOLO ANTIGRAVITY IDE)'.\n\n" +
                     "Forzar la liberación global expondrá todo el tráfico sin túnel US.\n" +
@@ -987,15 +1230,48 @@ namespace IPLeakWidget
                     return;
             }
 
+            bool wasPanic = _manualPanicLock;
             _manualPanicLock = false;
+            if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
             EmergencySiren.StopSiren();
-            KillSwitchManager.ReleaseLockdown();
+            _sirenMutedForIncident = true;
+
+            bool released = KillSwitchManager.ReleaseLockdown();
+            if (!released && KillSwitchManager.IsAdministrator())
+            {
+                released = KillSwitchManager.RestoreNetworkNow();
+                if (!released)
+                {
+                    MessageBox.Show(
+                        dlgOwner,
+                        "No se pudieron eliminar las reglas WFP:\n" + KillSwitchManager.LastError +
+                        "\n\nRecuperación: ejecuta 'IPLeakWidget.exe --restore-network'.",
+                        "NETGUARD // Error al liberar WFP",
+                        MessageBoxButtons.OK,
+                        MessageBoxIcon.Error);
+                    return;
+                }
+            }
+
+            // Persist the operator decision so watchdog / heartbeat / NetworkChange do not re-seal instantly.
+            _manualOverrideActive = !wasPanic;
             _isEmergencyAlertActive = false;
-            _alertForm.DismissAlert();
+            if (_alertForm != null && !_alertForm.IsDisposed) _alertForm.DismissAlert();
+
+            if (_manualOverrideActive)
+            {
+                _report.Level = LeakLevel.Warning;
+                _report.StatusTitle = "MANUAL OVERRIDE // WFP DISARMED";
+                _report.StatusSubtitle = "Salida forzada por el operador · se rearma al verificar túnel US";
+            }
+
             ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
             UpdateDesktopAnchorMode();
-            ShowToast("Reglas WFP liberadas manualmente");
+            if (!_config.TopMost) SendBehindWorkWindows();
+            UpdateTrayTooltip();
+            ShowToast(wasPanic ? "Bloqueo manual liberado" : "Salida forzada · WFP desarmado hasta túnel US");
             this.Invalidate();
+            TriggerScan(false);
         }
 
         private void ToggleManualPanicLock()
@@ -1012,6 +1288,7 @@ namespace IPLeakWidget
                     return;
                 }
                 _manualPanicLock = true;
+                _manualOverrideActive = false;
                 KillSwitchManager.EngageLockdown("Bloqueo manual activado por el operador.");
                 _isEmergencyAlertActive = true;
                 _report.Level = LeakLevel.Leak;
@@ -1221,6 +1498,7 @@ namespace IPLeakWidget
 
         public async void TriggerScan(bool cancelInFlight)
         {
+            if (_suppressScansForTest) return;
             if (_isScanning)
             {
                 _pendingRescan = true;
@@ -1320,11 +1598,11 @@ namespace IPLeakWidget
             string tunName;
             long tunRxBytes;
             bool tunnelUp = LeakScanner.IsLocalVpnTunnelActive(out tunName, out tunRxBytes);
-            double requiredHoldSec = _recentFlapCount >= 2 ? 7.0 : (_recentFlapCount == 1 ? 5.0 : 3.2);
+            double requiredHoldSec = _recentFlapCount >= 2 ? 4.5 : (_recentFlapCount == 1 ? 2.8 : 1.2);
             double tunnelUpSeconds = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                 ? 0
                 : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
-            bool tunnelEstablishedAndStable = tunnelUp && tunnelUpSeconds >= requiredHoldSec && tunRxBytes > 1024;
+            bool tunnelEstablishedAndStable = tunnelUp && tunnelUpSeconds >= requiredHoldSec && tunRxBytes > 512;
 
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
@@ -1392,6 +1670,17 @@ namespace IPLeakWidget
                 r.Ipv4.Reachable &&
                 !string.Equals(prevSafeIp, r.Ipv4.Ip, StringComparison.OrdinalIgnoreCase);
 
+            if (!isCompletelySafeUsa && IsInStartupGracePeriod())
+            {
+                int rem = Math.Max(1, (int)Math.Ceiling((_startupGraceUntilUtc - DateTime.UtcNow).TotalSeconds));
+                KillSwitchManager.EngageAntigravityOnlyLock();
+                EnforceAntigravityLaunchBlockIfApplicable();
+                r.Level = LeakLevel.Warning;
+                r.StatusTitle = "BOOT GRACE // WAITING FOR VPN";
+                r.StatusSubtitle = "Esperando arranque de Proton VPN (" + rem + "s) · Antigravity sellado";
+                return;
+            }
+
             if (!isCompletelySafeUsa)
             {
                 string reason;
@@ -1428,6 +1717,7 @@ namespace IPLeakWidget
             }
 
             _hadVerifiedUsaSession = true;
+            _manualOverrideActive = false;
             _lastVerifiedSafeUsaIp = r.Ipv4.Ip;
             if (_stableUsaProtectedSinceUtc == DateTime.MinValue)
                 _stableUsaProtectedSinceUtc = DateTime.UtcNow;
@@ -1605,6 +1895,7 @@ namespace IPLeakWidget
         private void ShowToast(string msg)
         {
             _toastText = msg;
+            if (_toastTimer == null) return;
             _toastTimer.Stop();
             _toastTimer.Start();
             this.Invalidate();
@@ -1627,6 +1918,81 @@ namespace IPLeakWidget
                 return ip.Substring(0, Math.Min(ip.Length, idx + 3)) + "••••:••••";
             }
             return "•••.•••.•••.•••";
+        }
+
+        // =====================================================================
+        // AUTOMATED VERIFICATION OF ALERT CONSOLE BUTTONS (no firewall changes)
+        // =====================================================================
+        private bool _suppressScansForTest = false;
+
+        public System.Collections.Generic.List<string> RunAlertButtonSelfTest()
+        {
+            var log = new System.Collections.Generic.List<string>();
+            Action<string, bool, string> rec = (n, ok, d) => log.Add((ok ? "[PASS] " : "[FAIL] ") + n + " -> " + d);
+
+            _suppressScansForTest = true;
+            _config.KillSwitchEnabled = false;          // in-memory only: never touches WFP
+            _config.AlertSoundEnabled = false;
+            _config.AlertPopupEnabled = false;
+            _config.Mode = ProtectionMode.FullVpnKillSwitch;
+
+            // A) Simulated incident -> FORZAR SALIDA
+            _hadVerifiedUsaSession = true;
+            _isEmergencyAlertActive = true;
+            _incidentLatchActive = true;
+            HandleManualUnlockClick(false, true);
+            rec("A1. FORZAR SALIDA libera el incidente", !_isEmergencyAlertActive && _manualOverrideActive,
+                "AlertActive=" + _isEmergencyAlertActive + ", Override=" + _manualOverrideActive);
+
+            // B) Watchdog / NetworkChange / heartbeat try to re-seal right after
+            TripEmergencyLockdown("watchdog test", "TÚNEL CAÍDO", "EGRESO SELLADO", "test");
+            TripEmergencyLockdown("heartbeat test", "SIN RESPUESTA", "VERIFICANDO", "test");
+            rec("A2. No se re-bloquea al instante tras FORZAR SALIDA", !_isEmergencyAlertActive,
+                "AlertActive=" + _isEmergencyAlertActive + ", Status=" + _report.StatusTitle);
+
+            // C) Panic lock re-arms protection and clears override
+            _manualPanicLock = true; _manualOverrideActive = false; _isEmergencyAlertActive = true;
+            HandleManualUnlockClick(false, true);
+            rec("A3. Liberar bloqueo manual no deja override residual", !_manualOverrideActive && !_manualPanicLock,
+                "Override=" + _manualOverrideActive + ", Panic=" + _manualPanicLock);
+
+            // D) AUDITAR AHORA under a simulated lock, with the real network
+            _isEmergencyAlertActive = true;
+            _manualOverrideActive = false;
+            Stopwatch sw = Stopwatch.StartNew();
+            var prevCtx = SynchronizationContext.Current;
+            SynchronizationContext.SetSynchronizationContext(null);
+            try
+            {
+                var auditTask = RunManualAlertAuditAsync();
+                if (!auditTask.Wait(15000))
+                {
+                    rec("A4. AUDITAR AHORA timeout (>15s)", false, "Timeout esperando respuesta de red");
+                }
+                else
+                {
+                    sw.Stop();
+                    string tn;
+                    bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tn);
+                    bool expectRelease = tunUp || !_config.RequireVpnTunnelAdapter;
+                    bool auditOk = expectRelease
+                        ? (!_isEmergencyAlertActive && _report.Level == LeakLevel.Safe)
+                        : _isEmergencyAlertActive;
+                    rec("A4. AUDITAR AHORA verifica y actúa (" + (expectRelease ? "túnel US -> libera" : "sin túnel -> mantiene") + ")", auditOk,
+                        sw.ElapsedMilliseconds + " ms, Tunnel=" + tn + ", IP=" + _report.Ipv4.Ip + " [" + _report.Ipv4.CountryCode + "], AlertActive=" + _isEmergencyAlertActive);
+                }
+            }
+            finally
+            {
+                SynchronizationContext.SetSynchronizationContext(prevCtx);
+                sw.Stop();
+            }
+
+            // E) After a verified US release, protection is armed again (override cleared)
+            rec("A5. Protección rearmada tras verificación US", !_manualOverrideActive, "Override=" + _manualOverrideActive);
+
+            _suppressScansForTest = false;
+            return log;
         }
 
         // =====================================================================

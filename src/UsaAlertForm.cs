@@ -169,7 +169,16 @@ namespace IPLeakWidget
         public void DismissAlert()
         {
             _pulseTimer.Stop();
+            _auditBusy = false;
             this.Hide();
+        }
+
+        private bool _auditBusy = false;
+
+        public void SetAuditBusy(bool busy)
+        {
+            _auditBusy = busy;
+            if (this.Visible) this.Invalidate();
         }
 
         public Bitmap RenderShowcaseBitmap(float renderScale)
@@ -360,9 +369,9 @@ namespace IPLeakWidget
                 g,
                 _btnRecheckRect,
                 VectorIcon.Refresh,
-                "AUDITAR AHORA",
-                _hoveredBtn == "recheck",
-                ButtonTone.Neutral);
+                _auditBusy ? "AUDITANDO..." : "AUDITAR AHORA",
+                _hoveredBtn == "recheck" && !_auditBusy,
+                _auditBusy ? ButtonTone.Cyan : ButtonTone.Neutral);
 
             DrawVectorActionButton(
                 g,
@@ -516,6 +525,9 @@ namespace IPLeakWidget
                 }
                 if (_btnRecheckRect.Contains(e.Location))
                 {
+                    if (_auditBusy) return;
+                    _auditBusy = true;
+                    this.Invalidate();
                     if (_onRecheck != null) _onRecheck();
                     return;
                 }
