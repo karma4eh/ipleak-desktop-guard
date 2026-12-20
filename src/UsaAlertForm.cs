@@ -71,7 +71,7 @@ namespace IPLeakWidget
             this.Text = "NETGUARD // FAIL-CLOSED WFP CONSOLE";
             this.FormBorderStyle = FormBorderStyle.None;
             this.StartPosition = FormStartPosition.CenterScreen;
-            this.TopMost = true;
+            this.TopMost = false;
             this.ShowInTaskbar = true;
             this.BackColor = UiTheme.ChassisAlertBg;
             this.DoubleBuffered = true;
@@ -96,6 +96,11 @@ namespace IPLeakWidget
                 _pulseBright = !_pulseBright;
                 this.Invalidate();
             };
+        }
+
+        protected override bool ShowWithoutActivation
+        {
+            get { return true; }
         }
 
         protected override void OnHandleCreated(EventArgs e)
@@ -150,9 +155,7 @@ namespace IPLeakWidget
                 CenterToPrimaryScreen();
             }
 
-            this.TopMost = true;
-            this.BringToFront();
-            this.Activate();
+            this.TopMost = false;
             _pulseTimer.Start();
             this.Invalidate();
         }
@@ -342,7 +345,7 @@ namespace IPLeakWidget
                 g,
                 _btnLocalModeRect,
                 VectorIcon.TerminalLock,
-                "PASAR A MODO MI IP LOCAL (LIBERAR RED · SELLAR SOLO ANTIGRAVITY IDE)",
+                "PASAR A MODO MI IP LOCAL (LIBERAR RED · SELLAR APPS PROTEGIDAS)",
                 _hoveredBtn == "localmode",
                 ButtonTone.Cyan);
 
@@ -548,7 +551,7 @@ namespace IPLeakWidget
             {
                 e.Cancel = true;
                 EmergencySiren.StopSiren();
-                this.Invalidate();
+                DismissAlert();
                 return;
             }
             _pulseTimer.Stop();

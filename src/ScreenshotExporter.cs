@@ -61,8 +61,8 @@ namespace IPLeakWidget
                 Timestamp = fixedTime.AddMinutes(12),
                 Level = LeakLevel.LocalIpMode,
                 IsUsaCompliant = true,
-                StatusTitle = "DIRECT ROUTE // IDE SEALED",
-                StatusSubtitle = "Tráfico local libre · Antigravity IDE sellado (0 B)",
+                StatusTitle = "DIRECT ROUTE // APPS SEALED",
+                StatusSubtitle = "Tráfico local libre · Apps protegidas selladas (0 B)",
                 DnsProbesSent = 21,
                 Ipv4 = new IpDetails
                 {
@@ -185,7 +185,7 @@ namespace IPLeakWidget
 
                 int capY = topY + maxCardH + 18;
                 DrawShadowedWindow(g, vpnBmp, x1, topY, capY, UiTheme.SignalEmerald, "01 // US TUNNEL [WFP ARMED]", "IPv4 + IPv6 + RFC 5389 STUN + 21 sondas DNS");
-                DrawShadowedWindow(g, directBmp, x2, topY, capY, UiTheme.SignalCyan, "02 // DIRECT ROUTE [IDE SEAL]", "Tráfico local libre · Antigravity IDE a 0 B");
+                DrawShadowedWindow(g, directBmp, x2, topY, capY, UiTheme.SignalCyan, "02 // DIRECT ROUTE [APP-GUARD]", "Tráfico local libre · Apps elegidas selladas a 0 B");
                 DrawShadowedWindow(g, lockBmp, x3, topY, capY, UiTheme.SignalCrimson, "03 // FAIL-CLOSED WFP CONSOLE", "DefaultOutboundAction=BLOCK · anti-flap WireGuard");
 
                 using (Pen frame = new Pen(Color.FromArgb(34, 42, 56), 2f))

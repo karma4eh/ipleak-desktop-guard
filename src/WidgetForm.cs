@@ -52,7 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-        public const string VersionTag = "v1.2.2";
+        public const string VersionTag = "v1.3.0";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -131,6 +131,7 @@ namespace IPLeakWidget
         public WidgetForm(bool headlessScreenshotMode)
         {
             _config = WidgetConfig.Load();
+            KillSwitchManager.SetConfiguredProtectedApps(_config.ProtectedApps);
 
             this.Text = "NETGUARD // IPLEAK TELEMETRY";
             this.FormBorderStyle = FormBorderStyle.None;
@@ -293,8 +294,8 @@ namespace IPLeakWidget
             try
             {
                 SetWindowOwner(this.Handle, IntPtr.Zero);
-                bool shouldForceTop = _config.TopMost || _isEmergencyAlertActive || KillSwitchManager.IsLocked;
-                this.TopMost = shouldForceTop;
+                // Non-invasive: only stay TopMost when the user explicitly pins the widget
+                this.TopMost = _config.TopMost;
             }
             catch { }
         }
@@ -491,10 +492,10 @@ namespace IPLeakWidget
             if (askIfAntigravityRunning && KillSwitchManager.IsAntigravityCurrentlyRunning())
             {
                 DialogResult dr = MessageBox.Show(
-                    "Vas a cambiar al perfil 'DIRECT IP [IDE-SEAL]' (Navegación sin VPN).\n\n" +
+                    "Vas a cambiar al perfil 'DIRECT IP [APP-GUARD]' (Navegación sin VPN).\n\n" +
                     "• Todo tu sistema y navegadores operarán libremente con tu IP local.\n" +
-                    "• Antigravity IDE se cerrará ordenadamente y quedará bloqueado en Firewall (0 bytes) e impedido de abrirse hasta volver a un túnel verificado en EE.UU.\n\n" +
-                    "¿Cerrar y sellar Antigravity IDE ahora?",
+                    "• Tus aplicaciones protegidas (" + KillSwitchManager.GetProtectedAppsSummary() + ") se cerrarán ordenadamente y quedarán selladas en Firewall (0 bytes) hasta volver a un túnel verificado en EE.UU.\n\n" +
+                    "¿Cerrar y sellar las apps protegidas ahora?",
                     "NETGUARD // Activar Perfil Direct IP",
                     MessageBoxButtons.YesNo,
                     MessageBoxIcon.Information);
@@ -627,7 +628,11 @@ namespace IPLeakWidget
                 _recentFlapCount = 0;
             }
 
-            int desiredWatchdogMs = (KillSwitchManager.IsLocked || _isEmergencyAlertActive) ? 250 : 1000;
+            int desiredWatchdogMs = (KillSwitchManager.IsLocked || _isEmergencyAlertActive ||
+                                     (tunUp && (IsInStartupGracePeriod() || IsInWifiReconnectGracePeriod() ||
+                                                (_config.Mode == ProtectionMode.LocalIpBlockAntigravity && _config.AutoRearmVpnModeOnTunnelConnect))))
+                ? 250
+                : 1000;
             if (_tunnelWatchdogTimer.Interval != desiredWatchdogMs)
                 _tunnelWatchdogTimer.Interval = desiredWatchdogMs;
 
@@ -821,7 +826,7 @@ namespace IPLeakWidget
 
             if (_config.RequireVpnTunnelAdapter)
             {
-                double requiredHoldSec = _recentFlapCount >= 2 ? 4.5 : (_recentFlapCount == 1 ? 2.8 : 1.2);
+                double requiredHoldSec = _recentFlapCount >= 2 ? 3.5 : (_recentFlapCount == 1 ? 2.0 : 0.4);
                 double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                     ? 0
                     : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
@@ -835,7 +840,7 @@ namespace IPLeakWidget
                             null,
                             null,
                             "Interfaz " + tunName + " activa",
-                            "Proton VPN negociando handshake... verificando estabilidad (" + rem + "s)");
+                            "VPN negociando handshake... verificando estabilidad (" + rem + "s)");
                     }
                     return;
                 }
@@ -852,29 +857,28 @@ namespace IPLeakWidget
                             string.Equals(quick1.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
                 if (!usa1) return;
 
-                await System.Threading.Tasks.Task.Delay(450);
-
-                string tunAfter;
-                long rxAfter;
-                bool stillUp = LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter);
-                if (_config.RequireVpnTunnelAdapter)
+                IpDetails verified = quick1;
+                if (_recentFlapCount >= 1)
                 {
-                    if (!stillUp || _tunnelContinuousUpSinceUtc == DateTime.MinValue)
+                    await System.Threading.Tasks.Task.Delay(350);
+                    string tunAfter;
+                    long rxAfter;
+                    bool stillUp = LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter);
+                    if (_config.RequireVpnTunnelAdapter && (!stillUp || rxAfter <= rxBefore))
                         return;
-                    if (rxAfter <= 512 || rxAfter <= rxBefore)
-                        return;
-                }
 
-                IpDetails quick2 = await LeakScanner.QuickCheckIpv4Async();
-                if (!quick2.Reachable) return;
-                bool usa2 = !_config.RequireUsaIp ||
-                            string.Equals(quick2.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
-                if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
-                    return;
+                    IpDetails quick2 = await LeakScanner.QuickCheckIpv4Async();
+                    if (!quick2.Reachable) return;
+                    bool usa2 = !_config.RequireUsaIp ||
+                                string.Equals(quick2.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
+                    if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
+                        return;
+                    verified = quick2;
+                }
 
                 if (_config.AutoUnlockWhenSafeUsa || !KillSwitchManager.IsLocked)
                 {
-                    ApplyVerifiedUsaRelease(quick2, tunName);
+                    ApplyVerifiedUsaRelease(verified, tunName);
                     TriggerScan(true);
                 }
                 else if (_alertForm != null && _alertForm.Visible)
@@ -882,9 +886,9 @@ namespace IPLeakWidget
                     if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
                     EmergencySiren.StopSiren();
                     _alertForm.UpdateLiveStatus(
-                        quick2.Ip,
-                        quick2.CountryName + " [US]",
-                        quick2.ProviderSummary,
+                        verified.Ip,
+                        verified.CountryName + " [US]",
+                        verified.ProviderSummary,
                         "HANDSHAKE US VERIFICADO — Pulsa 'FORZAR SALIDA' para liberar");
                 }
             }
@@ -955,7 +959,7 @@ namespace IPLeakWidget
             double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                 ? 0
                 : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
-            if (upSec < 1.2) return;
+            if (upSec < 0.4) return;
 
             _isFastRecoveryRunning = true;
             try
@@ -965,27 +969,16 @@ namespace IPLeakWidget
                 if (!q1.Reachable || !string.Equals(q1.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
                     return;
 
-                await System.Threading.Tasks.Task.Delay(450);
-
-                string tunAfter;
-                long rxAfter;
-                if (!LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter) || rxAfter <= 512 || rxAfter <= rxBefore)
-                    return;
-
-                IpDetails q2 = await LeakScanner.QuickCheckIpv4Async();
-                if (!q2.Reachable || !string.Equals(q2.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
-                    return;
-
                 _wasTunnelDownDuringLocalMode = false;
                 _config.Mode = ProtectionMode.FullVpnKillSwitch;
                 _config.Save();
-                ApplyVerifiedUsaRelease(q2, string.IsNullOrEmpty(tunAfter) ? tunName : tunAfter);
+                ApplyVerifiedUsaRelease(q1, tunName);
                 try
                 {
                     _trayIcon.ShowBalloonTip(
                         4000,
-                        "Proton VPN (USA) Estable — Antigravity Habilitado",
-                        "Ruta verificada (" + q2.Ip + "). El filtro WFP volvió a armarse.",
+                        "VPN (USA) Estable — Apps Protegidas Habilitadas",
+                        "Ruta verificada (" + q1.Ip + "). El filtro WFP volvió a armarse.",
                         ToolTipIcon.Info);
                 }
                 catch { }
@@ -1319,12 +1312,6 @@ namespace IPLeakWidget
 
             ApplyWindows11RoundedCorners(UiTheme.SignalCrimson);
             UpdateDesktopAnchorMode();
-
-            if (!isRepeatedFlap)
-            {
-                if (!this.Visible) this.Show();
-                this.BringToFront();
-            }
             this.Invalidate();
 
             bool sirenCooldownPassed = (DateTime.UtcNow - _lastSirenStartUtc).TotalSeconds >= 45;
@@ -1556,13 +1543,21 @@ namespace IPLeakWidget
                 _contextMenu.Items.Add(new ToolStripSeparator());
             }
 
-            ToolStripMenuItem miVpnMode = new ToolStripMenuItem("Perfil 1: US TUNNEL [WFP Kill Switch + Antigravity libre en US]");
+            ToolStripMenuItem miAppsSelector = new ToolStripMenuItem(
+                "Elegir Apps Protegidas (" + KillSwitchManager.EnabledProtectedAppsCount + " activas)...");
+            miAppsSelector.Font = new Font(_contextMenu.Font, FontStyle.Bold);
+            miAppsSelector.Click += (s, e) => OpenProtectedAppsSelector();
+            _contextMenu.Items.Add(miAppsSelector);
+
+            _contextMenu.Items.Add(new ToolStripSeparator());
+
+            ToolStripMenuItem miVpnMode = new ToolStripMenuItem("Perfil 1: US TUNNEL [WFP Kill Switch + Apps libres en US]");
             miVpnMode.Checked = (_config.Mode == ProtectionMode.FullVpnKillSwitch);
             miVpnMode.Font = new Font(_contextMenu.Font, _config.Mode == ProtectionMode.FullVpnKillSwitch ? FontStyle.Bold : FontStyle.Regular);
             miVpnMode.Click += (s, e) => ActivateFullVpnGuardMode();
             _contextMenu.Items.Add(miVpnMode);
 
-            ToolStripMenuItem miLocalMode = new ToolStripMenuItem("Perfil 2: DIRECT IP [Red libre · Sella exclusivamente Antigravity IDE]");
+            ToolStripMenuItem miLocalMode = new ToolStripMenuItem("Perfil 2: DIRECT IP [Red libre · Sella Apps Protegidas]");
             miLocalMode.Checked = (_config.Mode == ProtectionMode.LocalIpBlockAntigravity);
             miLocalMode.Font = new Font(_contextMenu.Font, _config.Mode == ProtectionMode.LocalIpBlockAntigravity ? FontStyle.Bold : FontStyle.Regular);
             miLocalMode.Click += (s, e) => ActivateLocalIpMode(true);
@@ -2061,6 +2056,32 @@ namespace IPLeakWidget
             }
         }
 
+        private void OpenProtectedAppsSelector()
+        {
+            using (ProtectedAppsForm dlg = new ProtectedAppsForm(_config.ProtectedApps, updated =>
+            {
+                _config.ProtectedApps = updated ?? new List<ProtectedAppEntry>();
+                _config.HasInitializedProtectedApps = true;
+                _config.Save();
+                KillSwitchManager.SetConfiguredProtectedApps(_config.ProtectedApps);
+
+                if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity ||
+                    _isOfflineNoInternet ||
+                    IsInStartupGracePeriod() ||
+                    IsInWifiReconnectGracePeriod())
+                {
+                    KillSwitchManager.EngageAntigravityOnlyLock();
+                    EnforceAntigravityLaunchBlockIfApplicable();
+                }
+
+                ShowToast("Apps protegidas actualizadas (" + KillSwitchManager.EnabledProtectedAppsCount + " activas)");
+                this.Invalidate();
+            }))
+            {
+                dlg.ShowDialog(this);
+            }
+        }
+
         private void ToggleCompactMode()
         {
             _config.CompactMode = !_config.CompactMode;
@@ -2346,8 +2367,8 @@ namespace IPLeakWidget
             else if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
                 pillCol = UiTheme.SignalCyan;
-                pillText = "IDE:0B";
-                pillTip = "Antigravity IDE sellado en Firewall (0 B) y Process Guard · Tráfico general libre";
+                pillText = "APP:0B";
+                pillTip = "Apps protegidas selladas en Firewall (0 B) y Process Guard · Clic para configurar";
             }
             else if (_config.KillSwitchEnabled)
             {
@@ -2379,6 +2400,8 @@ namespace IPLeakWidget
             DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_minimize", VectorIcon.Minimize, "Minimizar a 2º plano (sigue activo en el escudo junto al reloj)", false, false);
             bx -= (btnSize + gap);
             DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_menu", VectorIcon.Sliders, "Opciones técnicas, perfiles y prueba de alarma", false, false);
+            bx -= (btnSize + gap);
+            DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_apps", VectorIcon.TerminalLock, "Elegir aplicaciones protegidas (" + KillSwitchManager.EnabledProtectedAppsCount + " activas)", _config.Mode == ProtectionMode.LocalIpBlockAntigravity, false);
             bx -= (btnSize + gap);
             DrawVectorToolbarButton(g, new Rectangle(bx, by, btnSize, btnSize), "btn_compact", _config.CompactMode ? VectorIcon.ChevronDown : VectorIcon.ChevronUp, _config.CompactMode ? "Expandir matriz completa" : "Contraer a Mini-HUD", _config.CompactMode, false);
             bx -= (btnSize + gap);
@@ -2455,7 +2478,7 @@ namespace IPLeakWidget
                 g,
                 rightSeg,
                 VectorIcon.TerminalLock,
-                "DIRECT IP [IDE-SEAL]",
+                "DIRECT IP [APP-GUARD]",
                 !isVpnMode,
                 _hoveredId == "mode_local",
                 UiTheme.SignalCyan);
@@ -2464,14 +2487,14 @@ namespace IPLeakWidget
             {
                 Rect = leftSeg,
                 Id = "mode_vpn",
-                Tooltip = "Perfil US TUNNEL: Exige túnel verificado en EE.UU. · Antigravity libre · Kill Switch Fail-Closed activo"
+                Tooltip = "Perfil US TUNNEL: Exige túnel verificado en EE.UU. · Apps libres · Kill Switch Fail-Closed activo"
             });
 
             _hitRegions.Add(new HitAction
             {
                 Rect = rightSeg,
                 Id = "mode_local",
-                Tooltip = "Perfil DIRECT IP: Navegación normal con tu IP local sin VPN · Sella Antigravity IDE (Firewall 0 B + Process Guard)"
+                Tooltip = "Perfil DIRECT IP: Navegación normal con tu IP local · Sella tus Apps Protegidas (Firewall 0 B + cierre automático)"
             });
 
             return y + h;
@@ -2802,8 +2825,8 @@ namespace IPLeakWidget
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
                 nicLed = UiTheme.SignalCyan;
-                nicVal = "Antigravity.exe + LS bloqueados";
-                nicTag = "IDE:0B";
+                nicVal = KillSwitchManager.GetProtectedAppsSummary();
+                nicTag = "APP:0B";
             }
             else if (tunActive)
             {
@@ -3146,7 +3169,7 @@ namespace IPLeakWidget
                     }
                     else if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                     {
-                        ShowToast("Antigravity IDE sellado (" + Math.Max(2, KillSwitchManager.BlockedAntigravityBinsCount) + " binarios)");
+                        OpenProtectedAppsSelector();
                     }
                     else
                     {
@@ -3182,6 +3205,9 @@ namespace IPLeakWidget
                     break;
                 case "btn_compact":
                     ToggleCompactMode();
+                    break;
+                case "btn_apps":
+                    OpenProtectedAppsSelector();
                     break;
                 case "btn_menu":
                     _contextMenu.Show(this, new Point(pt.X, pt.Y + S(10)));

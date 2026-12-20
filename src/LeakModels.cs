@@ -103,6 +103,16 @@ namespace IPLeakWidget
         public string DetectedForeignProvider = "";
     }
 
+    public class ProtectedAppEntry
+    {
+        public string Name = "";
+        public string ProcessName = "";
+        public string ExecutablePath = "";
+        public string FolderPath = "";
+        public bool Enabled = true;
+        public bool TerminateOnBlock = true;
+    }
+
     public class WidgetConfig
     {
         public int X = -99999;
@@ -123,8 +133,10 @@ namespace IPLeakWidget
         public bool AutoUnlockWhenSafeUsa = true;
         public bool RequireVpnTunnelAdapter = true;
         public bool AlertSoundEnabled = true;
-        public bool AlertPopupEnabled = true;
+        public bool AlertPopupEnabled = false; // Non-invasive by default: no surprise popups stealing focus
         public int HeartbeatSeconds = 15; // Fast 15s lightweight heartbeat + 1s local tunnel watchdog
+        public bool HasInitializedProtectedApps = false;
+        public List<ProtectedAppEntry> ProtectedApps = new List<ProtectedAppEntry>();
 
         private static string ConfigPath
         {
@@ -157,12 +169,58 @@ namespace IPLeakWidget
                     {
                         if (cfg.Opacity < 0.55 || cfg.Opacity > 1.0) cfg.Opacity = 0.96;
                         if (cfg.HeartbeatSeconds < 10) cfg.HeartbeatSeconds = 15;
+                        if (cfg.ProtectedApps == null) cfg.ProtectedApps = new List<ProtectedAppEntry>();
+                        cfg.EnsureDefaultProtectedAppsIfNeeded();
                         return cfg;
                     }
                 }
             }
             catch { }
-            return new WidgetConfig();
+            WidgetConfig fresh = new WidgetConfig();
+            fresh.EnsureDefaultProtectedAppsIfNeeded();
+            return fresh;
+        }
+
+        public void EnsureDefaultProtectedAppsIfNeeded()
+        {
+            if (HasInitializedProtectedApps) return;
+            HasInitializedProtectedApps = true;
+
+            if (ProtectedApps == null)
+                ProtectedApps = new List<ProtectedAppEntry>();
+
+            if (ProtectedApps.Count == 0)
+            {
+                // Auto-detect Antigravity IDE if installed on this machine so existing setups stay protected seamlessly.
+                // On machines without Antigravity, the user can pick any app from the Protected Apps selector.
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+                string[] candidates = new string[]
+                {
+                    Path.Combine(localApp, @"Programs\antigravity"),
+                    Path.Combine(localApp, @"Programs\Antigravity"),
+                    Path.Combine(progFiles, "Antigravity")
+                };
+
+                foreach (string dir in candidates)
+                {
+                    if (!string.IsNullOrEmpty(dir) && Directory.Exists(dir))
+                    {
+                        string mainExe = Path.Combine(dir, "Antigravity.exe");
+                        ProtectedApps.Add(new ProtectedAppEntry
+                        {
+                            Name = "Antigravity IDE",
+                            ProcessName = "Antigravity",
+                            ExecutablePath = File.Exists(mainExe) ? mainExe : "",
+                            FolderPath = dir,
+                            Enabled = true,
+                            TerminateOnBlock = true
+                        });
+                        break;
+                    }
+                }
+                Save();
+            }
         }
 
         public void Save()

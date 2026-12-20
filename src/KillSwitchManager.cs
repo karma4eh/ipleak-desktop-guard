@@ -62,6 +62,7 @@ namespace IPLeakWidget
         private static readonly HashSet<string> _agyBlockedPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static readonly List<string> _sampleBlockedNames = new List<string>();
         private static HashSet<string> _agyExeCache = null;
+        private static List<ProtectedAppEntry> _configuredApps = new List<ProtectedAppEntry>();
         private static string _lastError = "";
         private static bool? _isAdminCache = null;
 
@@ -276,8 +277,65 @@ namespace IPLeakWidget
             RestoreNetworkNow();
         }
 
+        public static void SetConfiguredProtectedApps(List<ProtectedAppEntry> apps)
+        {
+            lock (LockObj)
+            {
+                _configuredApps = new List<ProtectedAppEntry>();
+                if (apps != null)
+                {
+                    foreach (ProtectedAppEntry a in apps)
+                    {
+                        if (a != null)
+                        {
+                            _configuredApps.Add(new ProtectedAppEntry
+                            {
+                                Name = a.Name ?? "",
+                                ProcessName = a.ProcessName ?? "",
+                                ExecutablePath = a.ExecutablePath ?? "",
+                                FolderPath = a.FolderPath ?? "",
+                                Enabled = a.Enabled,
+                                TerminateOnBlock = a.TerminateOnBlock
+                            });
+                        }
+                    }
+                }
+                _agyExeCache = null;
+            }
+        }
+
+        public static string GetProtectedAppsSummary()
+        {
+            lock (LockObj)
+            {
+                List<string> names = new List<string>();
+                foreach (ProtectedAppEntry a in _configuredApps)
+                {
+                    if (a.Enabled && !string.IsNullOrEmpty(a.Name))
+                        names.Add(a.Name);
+                }
+                if (names.Count == 0) return "Ninguna app seleccionada";
+                if (names.Count == 1) return names[0] + " sellado";
+                return names.Count + " apps (" + names[0] + "...)";
+            }
+        }
+
+        public static int EnabledProtectedAppsCount
+        {
+            get
+            {
+                lock (LockObj)
+                {
+                    int c = 0;
+                    foreach (ProtectedAppEntry a in _configuredApps)
+                        if (a.Enabled) c++;
+                    return c;
+                }
+            }
+        }
+
         // ------------------------------------------------------------------
-        // Antigravity-only guard
+        // Protected Apps guard (generic per-app isolation)
         // ------------------------------------------------------------------
 
         public static bool EngageAntigravityOnlyLock()
@@ -287,7 +345,7 @@ namespace IPLeakWidget
                 _isAgyLocked = true;
                 if (!IsAdministrator())
                 {
-                    _lastError = "Sin Admin: Antigravity solo se bloquea cerrando el proceso (sin regla de Firewall).";
+                    _lastError = "Sin Admin: las apps protegidas solo se cierran por proceso (sin regla de Firewall).";
                     return false;
                 }
 
@@ -295,15 +353,22 @@ namespace IPLeakWidget
                 {
                     object policy = CreatePolicy();
                     if (policy == null) return false;
-                    if (_agyBlockedPaths.Count == 0)
-                        RemoveRulesWithPrefix(policy, AgyPrefix);
-                    dynamic rules = ((dynamic)policy).Rules;
 
-                    foreach (string exePath in GetAntigravityExecutables(true))
+                    HashSet<string> targetExes = GetAntigravityExecutables(true);
+                    RemoveRulesWithPrefix(policy, AgyPrefix);
+                    _agyBlockedPaths.Clear();
+
+                    if (targetExes.Count == 0)
                     {
-                        if (_agyBlockedPaths.Contains(exePath)) continue;
+                        _lastError = "";
+                        return true;
+                    }
+
+                    dynamic rules = ((dynamic)policy).Rules;
+                    foreach (string exePath in targetExes)
+                    {
                         AddRule(rules, AgyPrefix, exePath, NET_FW_ACTION_BLOCK, AgyGroup,
-                            "IPLeak Guard: bloquea Antigravity IDE mientras navegas con tu IP local");
+                            "IPLeak Guard: bloquea aplicación protegida mientras navegas con tu IP local");
                         _agyBlockedPaths.Add(exePath);
                     }
                     _lastError = "";
@@ -382,32 +447,34 @@ namespace IPLeakWidget
                     try { if (!p.HasExited) p.Kill(); } catch { }
                 }
 
-                // Fallback for multi-process Electron trees: ensure no Antigravity.exe respawns survive
-                if (!graceful)
+                // Always run taskkill /T fallback if any process survived (e.g., multi-process Electron trees)
+                try
                 {
-                    try
+                    HashSet<string> survivingNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    foreach (Process p in targets)
                     {
-                        bool anyLeft = false;
-                        foreach (Process p in targets)
+                        try
                         {
-                            try { if (!p.HasExited) { anyLeft = true; break; } } catch { }
+                            if (!p.HasExited)
+                                survivingNames.Add(p.ProcessName + ".exe");
                         }
-                        if (anyLeft || Process.GetProcessesByName("Antigravity").Length > 0)
+                        catch { }
+                    }
+                    foreach (string img in survivingNames)
+                    {
+                        using (Process tk = Process.Start(new ProcessStartInfo
                         {
-                            using (Process tk = Process.Start(new ProcessStartInfo
-                            {
-                                FileName = "taskkill.exe",
-                                Arguments = "/F /IM Antigravity.exe /T",
-                                CreateNoWindow = true,
-                                UseShellExecute = false
-                            }))
-                            {
-                                if (tk != null) tk.WaitForExit(1500);
-                            }
+                            FileName = "taskkill.exe",
+                            Arguments = "/F /IM \"" + img + "\" /T",
+                            CreateNoWindow = true,
+                            UseShellExecute = false
+                        }))
+                        {
+                            if (tk != null) tk.WaitForExit(1500);
                         }
                     }
-                    catch { }
                 }
+                catch { }
             }
             finally
             {
@@ -424,15 +491,83 @@ namespace IPLeakWidget
         private static List<Process> GetAntigravityProcesses()
         {
             List<Process> result = new List<Process>();
+            List<ProtectedAppEntry> snapshot;
+            lock (LockObj)
+            {
+                snapshot = new List<ProtectedAppEntry>(_configuredApps);
+            }
+
+            if (snapshot.Count == 0) return result;
+
+            HashSet<string> targetProcNames = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> targetExePaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<string> targetFolders = new List<string>();
+
+            foreach (ProtectedAppEntry app in snapshot)
+            {
+                if (!app.Enabled || !app.TerminateOnBlock) continue;
+                if (!string.IsNullOrEmpty(app.ProcessName))
+                {
+                    string pn = app.ProcessName.Trim();
+                    if (pn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                        pn = pn.Substring(0, pn.Length - 4);
+                    if (!string.IsNullOrEmpty(pn)) targetProcNames.Add(pn);
+                }
+                if (!string.IsNullOrEmpty(app.ExecutablePath))
+                {
+                    targetExePaths.Add(app.ExecutablePath.Trim());
+                    string fn = Path.GetFileNameWithoutExtension(app.ExecutablePath.Trim());
+                    if (!string.IsNullOrEmpty(fn)) targetProcNames.Add(fn);
+                }
+                if (!string.IsNullOrEmpty(app.FolderPath))
+                {
+                    string dir = app.FolderPath.Trim().TrimEnd('\\') + "\\";
+                    if (!targetFolders.Contains(dir)) targetFolders.Add(dir);
+                }
+            }
+
+            if (targetProcNames.Count == 0 && targetExePaths.Count == 0 && targetFolders.Count == 0)
+                return result;
+
+            int myPid = Process.GetCurrentProcess().Id;
             try
             {
-                foreach (Process p in Process.GetProcessesByName("Antigravity"))
-                    result.Add(p);
-
-                foreach (Process p in Process.GetProcessesByName("language_server"))
+                foreach (Process p in Process.GetProcesses())
                 {
-                    string path = GetProcessImagePathFast(p.Id);
-                    if (!string.IsNullOrEmpty(path) && path.IndexOf(@"\Antigravity\", StringComparison.OrdinalIgnoreCase) >= 0)
+                    if (p.Id == myPid || p.Id <= 4) { p.Dispose(); continue; }
+                    bool matched = false;
+                    try
+                    {
+                        if (targetProcNames.Contains(p.ProcessName))
+                        {
+                            matched = true;
+                        }
+                        else if (targetExePaths.Count > 0 || targetFolders.Count > 0)
+                        {
+                            string path = GetProcessImagePathFast(p.Id);
+                            if (!string.IsNullOrEmpty(path))
+                            {
+                                if (targetExePaths.Contains(path))
+                                {
+                                    matched = true;
+                                }
+                                else
+                                {
+                                    foreach (string folder in targetFolders)
+                                    {
+                                        if (path.StartsWith(folder, StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            matched = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    catch { }
+
+                    if (matched)
                         result.Add(p);
                     else
                         p.Dispose();
@@ -442,34 +577,46 @@ namespace IPLeakWidget
             return result;
         }
 
-        /// <summary>
-        /// Antigravity binaries are discovered once and cached (the install folder is large,
-        /// scanning it every second was a CPU/disk waste in v1.0).
-        /// </summary>
         public static HashSet<string> GetAntigravityExecutables(bool refresh)
         {
             if (_agyExeCache != null && !refresh) return _agyExeCache;
 
             HashSet<string> exes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            List<ProtectedAppEntry> snapshot;
+            lock (LockObj)
+            {
+                snapshot = new List<ProtectedAppEntry>(_configuredApps);
+            }
+
             try
             {
-                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                string progFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
-                List<string> roots = new List<string>
+                List<string> roots = new List<string>();
+                foreach (ProtectedAppEntry app in snapshot)
                 {
-                    Path.Combine(localApp, @"Programs\Antigravity"),
-                    Path.Combine(progFiles, "Antigravity")
-                };
+                    if (!app.Enabled) continue;
 
-                foreach (Process p in Process.GetProcessesByName("Antigravity"))
-                {
-                    try
+                    if (!string.IsNullOrEmpty(app.ExecutablePath) && File.Exists(app.ExecutablePath))
+                        exes.Add(app.ExecutablePath);
+
+                    if (!string.IsNullOrEmpty(app.FolderPath) && Directory.Exists(app.FolderPath))
+                        roots.Add(app.FolderPath);
+
+                    if (!string.IsNullOrEmpty(app.ProcessName))
                     {
-                        string path = GetProcessImagePathFast(p.Id);
-                        if (!string.IsNullOrEmpty(path)) roots.Add(Path.GetDirectoryName(path));
+                        string pn = app.ProcessName.Trim();
+                        if (pn.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+                            pn = pn.Substring(0, pn.Length - 4);
+                        foreach (Process p in Process.GetProcessesByName(pn))
+                        {
+                            try
+                            {
+                                string path = GetProcessImagePathFast(p.Id);
+                                if (!string.IsNullOrEmpty(path)) exes.Add(path);
+                            }
+                            catch { }
+                            finally { try { p.Dispose(); } catch { } }
+                        }
                     }
-                    catch { }
-                    finally { try { p.Dispose(); } catch { } }
                 }
 
                 foreach (string root in roots)
@@ -795,7 +942,7 @@ namespace IPLeakWidget
             try { return Process.GetCurrentProcess().MainModule.FileName; } catch { return ""; }
         }
 
-        private static string GetProcessImagePathFast(int pid)
+        public static string GetProcessImagePathFast(int pid)
         {
             IntPtr hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
             if (hProc == IntPtr.Zero) return "";

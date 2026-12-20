@@ -2,12 +2,12 @@
 
 # IPLeak Desktop Guard — NETGUARD
 
-**Monitor nativo de telemetría de red para Windows: auditoría continua IPv4 / IPv6 / RFC 5389 STUN / DNS, doble perfil de egreso con Windows Filtering Platform fail-closed y sellado selectivo de IDE.**
+**Monitor nativo de telemetría de red para Windows: auditoría continua IPv4 / IPv6 / RFC 5389 STUN / DNS, Firewall fail-closed y aislamiento de IP real para cualquier aplicación que tú elijas.**
 
 [![Platform](https://img.shields.io/badge/Platform-Windows%2010%20%2F%2011%20(x64)-0078D4?style=for-the-badge&logo=windows)](https://github.com/karma4eh/ipleak-desktop-guard)
 [![Language](https://img.shields.io/badge/C%23-Native%20Win32%20%2F%20.NET-239120?style=for-the-badge&logo=csharp)](./src)
-[![Binary Size](https://img.shields.io/badge/Binary-~164%20KB%20Standalone-22C55E?style=for-the-badge)](./build.ps1)
-[![Release](https://img.shields.io/badge/Release-v1.2.0-0F172A?style=for-the-badge)](../../releases)
+[![Binary Size](https://img.shields.io/badge/Binary-~175%20KB%20Standalone-22C55E?style=for-the-badge)](./build.ps1)
+[![Release](https://img.shields.io/badge/Release-v1.3.0-0F172A?style=for-the-badge)](../../releases)
 [![Idle CPU](https://img.shields.io/badge/Idle%20CPU-0.0%25-38BDF8?style=for-the-badge)](./docs/ARCHITECTURE.md)
 [![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B?style=for-the-badge)](./LICENSE)
 
@@ -23,10 +23,10 @@
 
 ## Interfaz
 
-| `01` US TUNNEL · WFP armado | `02` DIRECT IP · IDE sellado | `03` Consola fail-closed |
+| `01` US TUNNEL · WFP armado | `02` DIRECT IP · Apps selladas | `03` Consola fail-closed |
 | :---: | :---: | :---: |
 | ![US Tunnel](assets/mode-us-tunnel.png) | ![Direct IP](assets/mode-direct-ideseal.png) | ![Fail-closed console](assets/console-failclosed.png) |
-| Egreso verificado en EE.UU., matriz de protocolos (IPv6, STUN, interfaz con contadores RX/TX en vivo) y resolutores DNS recursivos. | Navegación normal con IP local; solo `Antigravity.exe` y su language server quedan a 0 B por regla WFP + guardia de procesos de 500 ms. | `DefaultOutboundAction = BLOCK`, whitelist mínima (VPN, DNS/53, DHCP) y recuperación anti-flap antes de liberar la red. |
+| Egreso verificado en EE.UU., matriz de protocolos (IPv6, STUN, interfaz con contadores RX/TX en vivo) y resolutores DNS recursivos. | Navegación normal con IP local; solo las **apps elegidas por el usuario** quedan a 0 B por regla WFP + cierre automático en 500 ms. | `DefaultOutboundAction = BLOCK`, whitelist mínima (VPN, DNS/53, DHCP) y recuperación rápida sin robar el foco. |
 
 **Lenguaje visual (v1.2.0):** paleta neutra *obsidian-carbon* con señales semánticas (verde = verificado, cian = ruta directa, carmesí = sellado), iconografía vectorial dibujada por código (cero emojis, cero fuentes de iconos), tipografía `Cascadia Mono` para datos y `Segoe UI Variable` para texto, módulos con bisel superior de 1 px y rieles LED laterales. Todo renderizado con GDI+ — sin WebView, sin frameworks UI externos.
 
@@ -40,8 +40,8 @@ Abrir constantemente `https://ipleak.net/` en una pestaña del navegador consume
 
 1. **Auditoría continua idéntica a IPLeak.net**: Verifica en paralelo tu **IPv4 pública (ISP, ASN, País, Ciudad, Tor)**, exposición **IPv6**, fugas reales **UDP STUN / WebRTC (`RFC 5389`)** y **21 sondas de entropía DNS** contra servidores autoritativos independientes.
 2. **Doble Kill Switch Independiente (compatible con Proton VPN `ProTUN` / WireGuard / OpenVPN)**: Si tu túnel VPN cae o tu IP cambia fuera de **Estados Unidos (`US`)**, bloquea en **milisegundos** la salida a internet de todos los navegadores y procesos activos en el **Firewall de Windows**, dejando en lista blanca exclusivamente a los servicios de **Proton VPN** para que pueda reconectarse sin interbloqueos (*deadlock*) y levantando el bloqueo solo cuando confirma que la nueva conexión en EE.UU. es **100% segura y sin fugas**.
-3. **Modo Dual con Bloqueo Selectivo de Antigravity IDE (`DIRECT IP [IDE-SEAL]`)**: ¿Quieres desconectar tu VPN para navegar, ver streaming o jugar con baja latencia usando tu propia IP local sin exponer tu entorno de desarrollo? Con **1 clic**, el widget libera todo tu internet normal mientras **sella a 0 bytes en el Firewall e impide abrir Antigravity IDE** hasta que vuelvas a conectarte a una VPN de EE.UU.
-4. **Sirena Acústica Real de Emergencia**: Sintetiza digitalmente en memoria RAM una alarma de emergencia PCM armónica en bucle para alertarte al instante ante cualquier caída de túnel, con silenciamiento de 1 clic que mantiene el bloqueo de red activo.
+3. **Selector Universal de Apps Protegidas (`DIRECT IP [APP-GUARD]`)**: Elige **cualquier aplicación de Windows** (navegador, IDE, cliente de escritorio, etc.) cuya IP real nunca deba quedar expuesta. Con **1 clic**, liberas todo tu internet local para uso diario mientras sellas a **0 bytes** en el Firewall e impides abrir las aplicaciones seleccionadas hasta reconectar una VPN segura.
+4. **Tolerante a Wi-Fi / Arranque y Notificación Discreta**: Distingue caídas reales de VPN de cortes físicos de Wi-Fi (`OFFLINE // NO INTERNET`), espera el arranque de Windows/VPN sin falsas alarmas, emite un tono breve de notificación (sin sirenas molestas) y nunca roba el foco de tus ventanas de trabajo.
 
 ---
 
@@ -118,20 +118,20 @@ sequenceDiagram
 
 Justo debajo del encabezado del widget dispones de un conmutador directo entre ambos perfiles de trabajo:
 
-### 1. `US TUNNEL [WFP]` — Perfil de Desarrollo Seguro
-- **Comportamiento normal**: Mientras tu túnel VPN (`ProTUN` / WireGuard / OpenVPN) esté activo con IP de **EE.UU. (`US`)**, sin exposición IPv6, con UDP STUN idéntico a IPv4 y servidores DNS consistentes, **Antigravity IDE y todas tus aplicaciones operan libremente**.
+### 1. `US TUNNEL [WFP]` — Perfil de Túnel Seguro
+- **Comportamiento normal**: Mientras tu túnel VPN (`ProTUN` / WireGuard / OpenVPN) esté activo con IP de **EE.UU. (`US`)**, sin exposición IPv6, con UDP STUN idéntico a IPv4 y servidores DNS consistentes, **todas tus aplicaciones elegidas operan libremente**.
 - **Ante caída de túnel o cambio de IP**:
-  - Bloquea inmediatamente la salida de red de todos los procesos activos (y de cualquier proceso nuevo que se abra durante la emergencia).
-  - Cierra y protege Antigravity IDE si la IP dejó de ser de EE.UU.
-  - Activa la **sirena de emergencia** y el panel rojo flotante con opciones para **silenciar la sirena manteniendo el bloqueo**, **forzar verificación** o **cambiar con 1 clic al Modo Mi IP**.
+  - Bloquea inmediatamente la salida de red de los procesos activos (excepto si no hay Wi-Fi/internet físico, en cuyo caso marca `OFFLINE // NO INTERNET` sin alarmas falsas).
+  - Cierra y protege las aplicaciones configuradas si la IP dejó de ser segura.
+  - Emite una notificación discreta sin robar el foco ni tapar tus ventanas.
 
-### 2. `DIRECT IP [IDE-SEAL]` — Perfil de Uso Personal sin VPN
+### 2. `DIRECT IP [APP-GUARD]` — Perfil de Uso Personal sin VPN
 - Pensado para cuando deseas apagar la VPN y usar tu conexión residencial directa sin latencia adicional.
-- **Todo tu sistema funciona con normalidad** (Chrome, Edge, Firefox, juegos, llamadas, descargas), **sin sirenas y sin bloqueos globales**.
-- **Blindaje exclusivo sobre Antigravity IDE**:
-  1. **Reglas de Firewall Saliente (`0 bytes`)** aplicadas a `Antigravity.exe` y `resources\bin\language_server.exe`.
-  2. **Guardia de Ejecución (`500 ms`)**: Si haces doble clic por accidente sobre Antigravity mientras estás con tu IP local, intercepta e impide su apertura antes de que cargue la ventana y te recuerda activar primero tu VPN de EE.UU.
-- **Rearme Inteligente**: En cuanto vuelves a encender Proton VPN y el widget verifica una IP limpia en **EE.UU.**, desbloquea Antigravity y vuelve a armar automáticamente el modo **`US TUNNEL [WFP]`**.
+- **Todo tu sistema funciona con normalidad**, sin bloqueos globales ni notificaciones molestas.
+- **Blindaje configurable sobre las aplicaciones que elijas** (desde el botón de selector en la barra superior):
+  1. **Reglas de Firewall Saliente (`0 bytes`)** aplicadas a sus ejecutables y subprocesos.
+  2. **Cierre y Guardia de Ejecución (`500 ms`)**: si intentas abrir alguna app protegida mientras estás con tu IP local, la cierra e impide su apertura antes de que exponga tu IP real (con una sola notificación por intento).
+- **Rearme Rápido (< 1 s)**: En cuanto vuelves a encender la VPN y verifica ruta segura en **EE.UU.**, desbloquea las apps protegidas y vuelve a armar **`US TUNNEL [WFP]`**.
 
 ---
 
@@ -152,9 +152,10 @@ ipleak-desktop-guard/
 │   ├── Program.cs               # Punto de entrada, Mutex Single-Instance, DPI Awareness, UAC & CLI
 │   ├── LeakModels.cs            # Modelos de dominio, niveles de alerta y persistencia JSON
 │   ├── LeakScanner.cs           # Motores asíncronos IPv4, IPv6, RFC 5389 UDP STUN y 21 sondas DNS
-│   ├── KillSwitchManager.cs     # Controlador COM de Windows Firewall + Guardia de proceso Antigravity
-│   ├── EmergencySiren.cs        # Sintetizador matemático en memoria de sirena PCM 44.1 kHz 16-bit
-│   ├── UsaAlertForm.cs          # Consola flotante TopMost de emergencia y control de desbloqueo
+│   ├── KillSwitchManager.cs     # Controlador COM de Windows Firewall + Guardia de Apps Protegidas
+│   ├── ProtectedAppsForm.cs     # Selector visual para elegir cualquier app (.exe o abierta) a aislar
+│   ├── EmergencySiren.cs        # Sintetizador PCM en memoria de tono suave de notificación (0.42 s)
+│   ├── UsaAlertForm.cs          # Consola de emergencia no invasiva y control de desbloqueo
 │   ├── UiTheme.cs               # Sistema de diseño: paleta, tipografía, módulos e iconos vectoriales procedurales
 │   ├── ScreenshotExporter.cs    # Exportador determinista de capturas HiDPI desde el pipeline GDI+
 │   └── WidgetForm.cs            # HUD GDI+ con esquinas DWM Win11, perfiles duales y máquina de estados
