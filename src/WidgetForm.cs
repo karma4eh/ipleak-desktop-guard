@@ -52,7 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-        public const string VersionTag = "v1.3.1";
+        public const string VersionTag = "v1.3.2";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -629,7 +629,8 @@ namespace IPLeakWidget
             }
 
             int desiredWatchdogMs = (KillSwitchManager.IsLocked || _isEmergencyAlertActive ||
-                                     (tunUp && (IsInStartupGracePeriod() || IsInWifiReconnectGracePeriod() ||
+                                     (tunUp && (_manualOverrideActive || _report.Level != LeakLevel.Safe ||
+                                                IsInStartupGracePeriod() || IsInWifiReconnectGracePeriod() ||
                                                 (_config.Mode == ProtectionMode.LocalIpBlockAntigravity && _config.AutoRearmVpnModeOnTunnelConnect))))
                 ? 250
                 : 1000;
@@ -787,7 +788,9 @@ namespace IPLeakWidget
                 }
             }
 
-            if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock && tunUp)
+            if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive || _manualOverrideActive ||
+                 (!_hadVerifiedUsaSession && _report.Level != LeakLevel.Safe)) &&
+                !_manualPanicLock && tunUp)
             {
                 if (tunnelJustCameUp)
                 {
