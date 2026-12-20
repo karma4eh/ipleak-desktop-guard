@@ -52,7 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-        public const string VersionTag = "v1.3.0";
+        public const string VersionTag = "v1.3.1";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -826,7 +826,7 @@ namespace IPLeakWidget
 
             if (_config.RequireVpnTunnelAdapter)
             {
-                double requiredHoldSec = _recentFlapCount >= 2 ? 3.5 : (_recentFlapCount == 1 ? 2.0 : 0.4);
+                double requiredHoldSec = _recentFlapCount >= 2 ? 4.0 : (_recentFlapCount == 1 ? 2.5 : 1.2);
                 double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                     ? 0
                     : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
@@ -857,24 +857,29 @@ namespace IPLeakWidget
                             string.Equals(quick1.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
                 if (!usa1) return;
 
-                IpDetails verified = quick1;
-                if (_recentFlapCount >= 1)
-                {
-                    await System.Threading.Tasks.Task.Delay(350);
-                    string tunAfter;
-                    long rxAfter;
-                    bool stillUp = LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter);
-                    if (_config.RequireVpnTunnelAdapter && (!stillUp || rxAfter <= rxBefore))
-                        return;
+                // Ensure the probe actually traversed the VPN tunnel (RX bytes grew) and adapter stayed UP
+                string tunMid;
+                long rxMid;
+                bool midUp = LeakScanner.IsLocalVpnTunnelActive(out tunMid, out rxMid);
+                if (_config.RequireVpnTunnelAdapter && (!midUp || rxMid <= rxBefore || rxMid < 1024))
+                    return;
 
-                    IpDetails quick2 = await LeakScanner.QuickCheckIpv4Async();
-                    if (!quick2.Reachable) return;
-                    bool usa2 = !_config.RequireUsaIp ||
-                                string.Equals(quick2.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
-                    if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
-                        return;
-                    verified = quick2;
-                }
+                await System.Threading.Tasks.Task.Delay(250);
+
+                string tunAfter;
+                long rxAfter;
+                bool stillUp = LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter);
+                if (_config.RequireVpnTunnelAdapter && (!stillUp || _tunnelContinuousUpSinceUtc == DateTime.MinValue || rxAfter < rxMid))
+                    return;
+
+                IpDetails quick2 = await LeakScanner.QuickCheckIpv4Async();
+                if (!quick2.Reachable) return;
+                bool usa2 = !_config.RequireUsaIp ||
+                            string.Equals(quick2.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
+                if (!usa2 || !string.Equals(quick1.Ip, quick2.Ip, StringComparison.OrdinalIgnoreCase))
+                    return;
+
+                IpDetails verified = quick2;
 
                 if (_config.AutoUnlockWhenSafeUsa || !KillSwitchManager.IsLocked)
                 {
@@ -959,7 +964,7 @@ namespace IPLeakWidget
             double upSec = _tunnelContinuousUpSinceUtc == DateTime.MinValue
                 ? 0
                 : (DateTime.UtcNow - _tunnelContinuousUpSinceUtc).TotalSeconds;
-            if (upSec < 0.4) return;
+            if (upSec < 1.2) return;
 
             _isFastRecoveryRunning = true;
             try
@@ -969,16 +974,34 @@ namespace IPLeakWidget
                 if (!q1.Reachable || !string.Equals(q1.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
                     return;
 
+                string tunMid;
+                long rxMid;
+                if (!LeakScanner.IsLocalVpnTunnelActive(out tunMid, out rxMid) || rxMid <= rxBefore || rxMid < 1024)
+                    return;
+
+                await System.Threading.Tasks.Task.Delay(250);
+
+                string tunAfter;
+                long rxAfter;
+                if (!LeakScanner.IsLocalVpnTunnelActive(out tunAfter, out rxAfter) || _tunnelContinuousUpSinceUtc == DateTime.MinValue)
+                    return;
+
+                IpDetails q2 = await LeakScanner.QuickCheckIpv4Async();
+                if (!q2.Reachable || !string.Equals(q2.CountryCode, "US", StringComparison.OrdinalIgnoreCase))
+                    return;
+                if (!string.Equals(q1.Ip, q2.Ip, StringComparison.OrdinalIgnoreCase))
+                    return;
+
                 _wasTunnelDownDuringLocalMode = false;
                 _config.Mode = ProtectionMode.FullVpnKillSwitch;
                 _config.Save();
-                ApplyVerifiedUsaRelease(q1, tunName);
+                ApplyVerifiedUsaRelease(q2, string.IsNullOrEmpty(tunAfter) ? tunName : tunAfter);
                 try
                 {
                     _trayIcon.ShowBalloonTip(
                         4000,
                         "VPN (USA) Estable — Apps Protegidas Habilitadas",
-                        "Ruta verificada (" + q1.Ip + "). El filtro WFP volvió a armarse.",
+                        "Ruta verificada (" + q2.Ip + "). El filtro WFP volvió a armarse.",
                         ToolTipIcon.Info);
                 }
                 catch { }
@@ -1818,7 +1841,9 @@ namespace IPLeakWidget
                 return;
             }
 
-            bool recoveringFromIncident = KillSwitchManager.IsLocked || _isEmergencyAlertActive;
+            bool recoveringFromIncident = KillSwitchManager.IsLocked || _isEmergencyAlertActive ||
+                                          !_hadVerifiedUsaSession || IsInStartupGracePeriod() ||
+                                          IsInWifiReconnectGracePeriod() || _isOfflineNoInternet;
             bool tunnelOk = !_config.RequireVpnTunnelAdapter ||
                             (recoveringFromIncident ? tunnelEstablishedAndStable : tunnelUp);
             bool isCompletelySafeUsa =
