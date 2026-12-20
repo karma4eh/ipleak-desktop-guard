@@ -381,6 +381,33 @@ namespace IPLeakWidget
                 {
                     try { if (!p.HasExited) p.Kill(); } catch { }
                 }
+
+                // Fallback for multi-process Electron trees: ensure no Antigravity.exe respawns survive
+                if (!graceful)
+                {
+                    try
+                    {
+                        bool anyLeft = false;
+                        foreach (Process p in targets)
+                        {
+                            try { if (!p.HasExited) { anyLeft = true; break; } } catch { }
+                        }
+                        if (anyLeft || Process.GetProcessesByName("Antigravity").Length > 0)
+                        {
+                            using (Process tk = Process.Start(new ProcessStartInfo
+                            {
+                                FileName = "taskkill.exe",
+                                Arguments = "/F /IM Antigravity.exe /T",
+                                CreateNoWindow = true,
+                                UseShellExecute = false
+                            }))
+                            {
+                                if (tk != null) tk.WaitForExit(1500);
+                            }
+                        }
+                    }
+                    catch { }
+                }
             }
             finally
             {

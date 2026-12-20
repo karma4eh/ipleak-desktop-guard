@@ -42,6 +42,62 @@ namespace IPLeakWidget
         /// Filters out Windows transition/virtualization adapters (Teredo, ISATAP, Hyper-V, VMware, Bluetooth)
         /// and requires an assigned non-APIPA IPv4 address on the tunnel interface.
         /// </summary>
+        /// <summary>
+        /// Checks in 0 ms (no network traffic) whether the machine has at least one UP physical
+        /// Wi-Fi or Ethernet interface with a valid non-APIPA IPv4 address and default gateway.
+        /// Distinguishes "Wi-Fi / Internet disconnected" from "Wi-Fi connected but VPN dropped".
+        /// </summary>
+        public static bool HasPhysicalInternetAdapter(out string physicalAdapterName)
+        {
+            physicalAdapterName = "";
+            try
+            {
+                NetworkInterface[] nics = NetworkInterface.GetAllNetworkInterfaces();
+                foreach (NetworkInterface nic in nics)
+                {
+                    if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                    if (nic.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                        nic.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                        continue;
+
+                    string desc = (nic.Name + " " + nic.Description).ToLowerInvariant();
+                    if (IsIgnoredVirtualAdapter(desc)) continue;
+
+                    bool isVpn = desc.Contains("protun") || desc.Contains("proton") ||
+                                 desc.Contains("wireguard") || desc.Contains("wintun") ||
+                                 desc.Contains("openvpn") || desc.Contains("nordlynx") ||
+                                 desc.Contains("mullvad") || desc.Contains("surfshark") ||
+                                 desc.Contains("eddie") || desc.Contains("tailscale") ||
+                                 desc.Contains("tap-windows") || desc.Contains("vpn") ||
+                                 nic.NetworkInterfaceType == NetworkInterfaceType.Ppp;
+                    if (isVpn) continue;
+
+                    if (!HasValidIpv4Address(nic)) continue;
+
+                    IPInterfaceProperties props = nic.GetIPProperties();
+                    bool hasGateway = false;
+                    foreach (GatewayIPAddressInformation gw in props.GatewayAddresses)
+                    {
+                        if (gw.Address != null &&
+                            gw.Address.AddressFamily == AddressFamily.InterNetwork &&
+                            !gw.Address.Equals(IPAddress.Any))
+                        {
+                            hasGateway = true;
+                            break;
+                        }
+                    }
+
+                    if (hasGateway)
+                    {
+                        physicalAdapterName = nic.Name;
+                        return true;
+                    }
+                }
+            }
+            catch { }
+            return false;
+        }
+
         public static bool IsLocalVpnTunnelActive(out string adapterName)
         {
             long ignoredBytes;

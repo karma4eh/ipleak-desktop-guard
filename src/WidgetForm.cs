@@ -52,7 +52,7 @@ namespace IPLeakWidget
         private const string StartupRegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
         private const string StartupValueName = "IPLeakDesktopWidget";
         public const string ScheduledTaskName = "IPLeakDesktopGuard";
-        public const string VersionTag = "v1.2.1";
+        public const string VersionTag = "v1.2.2";
 
         private WidgetConfig _config;
         private ScanReport _report = new ScanReport();
@@ -81,6 +81,9 @@ namespace IPLeakWidget
         private DateTime _lastAgyBlockNotice = DateTime.MinValue;
         private bool _agyBlockedAlertSent = false;
         private DateTime _startupGraceUntilUtc = DateTime.MinValue;
+        private bool _lastObservedPhysicalUp = true;
+        private DateTime _wifiReconnectGraceUntilUtc = DateTime.MinValue;
+        private bool _isOfflineNoInternet = false;
         private CancellationTokenSource _scanCts;
 
         // Deterministic offscreen preview state for real screenshot generation
@@ -231,6 +234,10 @@ namespace IPLeakWidget
                 KillSwitchManager.RestoreNetworkNow();
             }
 
+            string physAdapter;
+            bool physicalUp = LeakScanner.HasPhysicalInternetAdapter(out physAdapter);
+            _lastObservedPhysicalUp = physicalUp;
+
             string tun;
             bool tunnelUp = LeakScanner.IsLocalVpnTunnelActive(out tun);
             _lastObservedTunnelUp = tunnelUp;
@@ -246,7 +253,11 @@ namespace IPLeakWidget
             else
             {
                 KillSwitchManager.ReleaseAntigravityOnlyLock();
-                if (_config.KillSwitchEnabled && _config.RequireVpnTunnelAdapter && !tunnelUp)
+                if (!physicalUp)
+                {
+                    EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física al iniciar · Antigravity sellado");
+                }
+                else if (_config.KillSwitchEnabled && _config.RequireVpnTunnelAdapter && !tunnelUp)
                 {
                     // Boot/Startup grace (60s): let Windows & Proton VPN finish booting before sounding alarms
                     // or blocking all outbound traffic, while keeping Antigravity IDE sealed preventively.
@@ -423,7 +434,12 @@ namespace IPLeakWidget
                     KillSwitchManager.EngageAntigravityOnlyLock();
                 }
             }
-            else if (KillSwitchManager.IsLocked && !_manualPanicLock)
+            else if (_isOfflineNoInternet || IsInStartupGracePeriod() || IsInWifiReconnectGracePeriod() || KillSwitchManager.IsAntigravityFirewallRuleActive)
+            {
+                // Keep Antigravity closed and sealed whenever offline or waiting for VPN handshake
+                shouldBlockAntigravity = true;
+            }
+            else if ((KillSwitchManager.IsLocked || _isEmergencyAlertActive) && !_manualPanicLock)
             {
                 bool verifiedNonUsa = _report.Ipv4.Reachable &&
                                       !string.Equals(_report.Ipv4.CountryCode, "US", StringComparison.OrdinalIgnoreCase);
@@ -464,6 +480,13 @@ namespace IPLeakWidget
         {
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                 return;
+
+            string physCheck;
+            if (!LeakScanner.HasPhysicalInternetAdapter(out physCheck))
+            {
+                EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
+                return;
+            }
 
             if (askIfAntigravityRunning && KillSwitchManager.IsAntigravityCurrentlyRunning())
             {
@@ -520,6 +543,8 @@ namespace IPLeakWidget
             _wasTunnelDownDuringLocalMode = false;
             _manualOverrideActive = false;
             _startupGraceUntilUtc = DateTime.MinValue;
+            _wifiReconnectGraceUntilUtc = DateTime.MinValue;
+            _isOfflineNoInternet = false;
             _agyBlockedAlertSent = false;
 
             string tun;
@@ -566,6 +591,12 @@ namespace IPLeakWidget
             }
             catch { }
 
+            string physAdapter;
+            bool physicalUp = LeakScanner.HasPhysicalInternetAdapter(out physAdapter);
+            bool physicalJustDropped = !physicalUp && _lastObservedPhysicalUp;
+            bool physicalJustReturned = physicalUp && !_lastObservedPhysicalUp;
+            _lastObservedPhysicalUp = physicalUp;
+
             string tun;
             long tunBytesRx;
             bool tunUp = LeakScanner.IsLocalVpnTunnelActive(out tun, out tunBytesRx);
@@ -602,6 +633,17 @@ namespace IPLeakWidget
 
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
             {
+                if (!physicalUp)
+                {
+                    _wasTunnelDownDuringLocalMode = true;
+                    if (physicalJustDropped && !_isScanning)
+                    {
+                        _report.StatusSubtitle = "Sin enlace Wi-Fi/red física · Antigravity sellado";
+                        this.Invalidate();
+                    }
+                    return;
+                }
+
                 if (!tunUp)
                 {
                     _wasTunnelDownDuringLocalMode = true;
@@ -610,6 +652,82 @@ namespace IPLeakWidget
                 {
                     if (tunnelJustCameUp) LeakScanner.FlushOsDnsCache();
                     await TryFastRearmFromDirectModeAsync();
+                }
+                return;
+            }
+
+            // Wi-Fi / Physical internet offline handling: NO alarms, NO global lockdown (cannot leak without internet),
+            // keep Antigravity sealed preventively and wait cleanly for link recovery.
+            if (!physicalUp)
+            {
+                if (physicalJustDropped || !_isOfflineNoInternet || KillSwitchManager.IsLocked || _isEmergencyAlertActive)
+                {
+                    EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
+                }
+                return;
+            }
+
+            if (physicalJustReturned)
+            {
+                _isOfflineNoInternet = false;
+                if (!tunUp)
+                {
+                    // Give WireGuard / Proton VPN 15s to re-negotiate over the newly restored Wi-Fi without false alarms
+                    _wifiReconnectGraceUntilUtc = DateTime.UtcNow.AddSeconds(15);
+                    KillSwitchManager.EngageAntigravityOnlyLock();
+                    EnforceAntigravityLaunchBlockIfApplicable();
+                }
+                LeakScanner.FlushOsDnsCache();
+            }
+
+            if (IsInWifiReconnectGracePeriod())
+            {
+                if (tunUp)
+                {
+                    if (tunnelJustCameUp) LeakScanner.FlushOsDnsCache();
+                    await TryFastUsaRecoveryAsync();
+                }
+                else if (!_isScanning)
+                {
+                    int rem = Math.Max(1, (int)Math.Ceiling((_wifiReconnectGraceUntilUtc - DateTime.UtcNow).TotalSeconds));
+                    _report.Level = LeakLevel.Warning;
+                    _report.StatusTitle = "WI-FI RECONNECTED // SYNCING VPN";
+                    _report.StatusSubtitle = "Wi-Fi restaurado · esperando túnel Proton VPN (" + rem + "s)";
+                    this.Invalidate();
+                }
+                return;
+            }
+
+            if (_wifiReconnectGraceUntilUtc != DateTime.MinValue &&
+                DateTime.UtcNow >= _wifiReconnectGraceUntilUtc &&
+                !tunUp &&
+                _hadVerifiedUsaSession &&
+                !KillSwitchManager.IsLocked &&
+                !_manualOverrideActive &&
+                !_manualPanicLock &&
+                _config.KillSwitchEnabled &&
+                _config.RequireVpnTunnelAdapter)
+            {
+                _wifiReconnectGraceUntilUtc = DateTime.MinValue;
+                TripEmergencyLockdown(
+                    "Wi-Fi activo sin túnel VPN tras reconexión — Salida sellada.",
+                    "SIN TÚNEL VPN",
+                    "FUERA DE RUTA SEGURA",
+                    "Wi-Fi activo sin Proton VPN");
+                return;
+            }
+
+            if (_isOfflineNoInternet)
+            {
+                _isOfflineNoInternet = false;
+                if (tunUp)
+                {
+                    LeakScanner.FlushOsDnsCache();
+                    await TryFastUsaRecoveryAsync();
+                }
+                else
+                {
+                    TriggerScan(true);
                 }
                 return;
             }
@@ -787,6 +905,44 @@ namespace IPLeakWidget
                    DateTime.UtcNow < _startupGraceUntilUtc;
         }
 
+        private bool IsInWifiReconnectGracePeriod()
+        {
+            return _config.Mode == ProtectionMode.FullVpnKillSwitch &&
+                   !_manualPanicLock &&
+                   !_manualOverrideActive &&
+                   _wifiReconnectGraceUntilUtc != DateTime.MinValue &&
+                   DateTime.UtcNow < _wifiReconnectGraceUntilUtc;
+        }
+
+        private void EnterOfflineNoInternetState(string subtitle)
+        {
+            _isOfflineNoInternet = true;
+            _isEmergencyAlertActive = false;
+            _wifiReconnectGraceUntilUtc = DateTime.MinValue;
+            if (_sirenAutoStopTimer != null) _sirenAutoStopTimer.Stop();
+            EmergencySiren.StopSiren();
+
+            if (KillSwitchManager.IsLocked && !_manualPanicLock)
+            {
+                KillSwitchManager.ReleaseLockdown();
+            }
+            KillSwitchManager.EngageAntigravityOnlyLock();
+            EnforceAntigravityLaunchBlockIfApplicable();
+
+            if (_alertForm != null && _alertForm.Visible)
+                _alertForm.DismissAlert();
+
+            _report.Level = LeakLevel.Offline;
+            _report.StatusTitle = "OFFLINE // NO INTERNET";
+            _report.StatusSubtitle = subtitle;
+            _report.Timestamp = DateTime.Now;
+
+            ApplyWindows11RoundedCorners(UiTheme.BorderSubtle);
+            UpdateDesktopAnchorMode();
+            UpdateTrayTooltip();
+            this.Invalidate();
+        }
+
         private async System.Threading.Tasks.Task TryFastRearmFromDirectModeAsync()
         {
             if (_isFastRecoveryRunning || _config.Mode != ProtectionMode.LocalIpBlockAntigravity) return;
@@ -853,6 +1009,8 @@ namespace IPLeakWidget
             _stableUsaProtectedSinceUtc = DateTime.UtcNow;
             _manualOverrideActive = false;
             _startupGraceUntilUtc = DateTime.MinValue;
+            _wifiReconnectGraceUntilUtc = DateTime.MinValue;
+            _isOfflineNoInternet = false;
             _agyBlockedAlertSent = false;
             KillSwitchManager.ReleaseAntigravityOnlyLock();
 
@@ -992,16 +1150,19 @@ namespace IPLeakWidget
                 IpDetails quick = await LeakScanner.QuickCheckIpv4Async();
                 if (!quick.Reachable)
                 {
-                    if (_config.Mode == ProtectionMode.FullVpnKillSwitch && _config.KillSwitchEnabled && _hadVerifiedUsaSession)
+                    string phys;
+                    if (!LeakScanner.HasPhysicalInternetAdapter(out phys))
+                    {
+                        EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
+                        return;
+                    }
+                    // Physical adapter is UP but no internet reaches outside -> offline ISP/router, not a leak
+                    if (_config.Mode == ProtectionMode.FullVpnKillSwitch && !KillSwitchManager.IsLocked)
                     {
                         string tun;
                         if (!LeakScanner.IsLocalVpnTunnelActive(out tun))
                         {
-                            TripEmergencyLockdown(
-                                "Pérdida de enlace VPN — Tráfico bloqueado preventivamente.",
-                                "SIN RESPUESTA",
-                                "VERIFICANDO...",
-                                "Bloqueo preventivo WFP");
+                            EnterOfflineNoInternetState("Sin salida a internet en la red · Antigravity sellado");
                         }
                     }
                     return;
@@ -1065,10 +1226,19 @@ namespace IPLeakWidget
             {
                 this.BeginInvoke((Action)(() =>
                 {
+                    string phys;
+                    if (!LeakScanner.HasPhysicalInternetAdapter(out phys))
+                    {
+                        EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
+                        return;
+                    }
+
                     if (_config.Mode == ProtectionMode.FullVpnKillSwitch &&
                         _config.KillSwitchEnabled &&
                         _config.RequireVpnTunnelAdapter &&
                         _hadVerifiedUsaSession &&
+                        !IsInStartupGracePeriod() &&
+                        !IsInWifiReconnectGracePeriod() &&
                         !KillSwitchManager.IsLocked)
                     {
                         string tun;
@@ -1097,6 +1267,13 @@ namespace IPLeakWidget
         {
             if (_config.Mode == ProtectionMode.LocalIpBlockAntigravity)
                 return;
+
+            string physCheck;
+            if (!LeakScanner.HasPhysicalInternetAdapter(out physCheck))
+            {
+                EnterOfflineNoInternetState("Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
+                return;
+            }
 
             // Operator forced egress: do not re-seal until a verified US tunnel re-arms protection.
             if (_manualOverrideActive && !_manualPanicLock)
@@ -1678,6 +1855,27 @@ namespace IPLeakWidget
                 r.Level = LeakLevel.Warning;
                 r.StatusTitle = "BOOT GRACE // WAITING FOR VPN";
                 r.StatusSubtitle = "Esperando arranque de Proton VPN (" + rem + "s) · Antigravity sellado";
+                return;
+            }
+
+            if (!isCompletelySafeUsa && IsInWifiReconnectGracePeriod())
+            {
+                int rem = Math.Max(1, (int)Math.Ceiling((_wifiReconnectGraceUntilUtc - DateTime.UtcNow).TotalSeconds));
+                KillSwitchManager.EngageAntigravityOnlyLock();
+                EnforceAntigravityLaunchBlockIfApplicable();
+                r.Level = LeakLevel.Warning;
+                r.StatusTitle = "WI-FI RECONNECTED // SYNCING VPN";
+                r.StatusSubtitle = "Wi-Fi restaurado · esperando túnel Proton VPN (" + rem + "s)";
+                return;
+            }
+
+            if (!isCompletelySafeUsa && !r.Ipv4.Reachable && !KillSwitchManager.IsLocked)
+            {
+                string phys;
+                bool physUp = LeakScanner.HasPhysicalInternetAdapter(out phys);
+                EnterOfflineNoInternetState(physUp
+                    ? "Sin salida a internet en la red · Antigravity sellado"
+                    : "Sin conexión Wi-Fi/red física · Esperando internet (Antigravity sellado)");
                 return;
             }
 

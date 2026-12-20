@@ -24,17 +24,17 @@ namespace IPLeakWidget
         {
             lock (SyncLock)
             {
-                if (_isPlaying) return;
                 try
                 {
                     EnsureInitialized();
                     _wavStream.Position = 0;
-                    _player.PlayLooping();
-                    _isPlaying = true;
+                    // Play once as a gentle desktop notification chime instead of a looping siren
+                    _player.Play();
+                    _isPlaying = false;
                 }
                 catch
                 {
-                    try { SystemSounds.Hand.Play(); } catch { }
+                    try { SystemSounds.Asterisk.Play(); } catch { }
                 }
             }
         }
@@ -43,14 +43,13 @@ namespace IPLeakWidget
         {
             lock (SyncLock)
             {
-                if (!_isPlaying && _player == null) return;
+                _isPlaying = false;
+                if (_player == null) return;
                 try
                 {
-                    if (_player != null)
-                        _player.Stop();
+                    _player.Stop();
                 }
                 catch { }
-                _isPlaying = false;
             }
         }
 
@@ -58,9 +57,9 @@ namespace IPLeakWidget
         {
             if (_player != null && _wavStream != null) return;
 
-            // Synthesize a 1.1-second urgent emergency klaxon / red-alert wail (44.1 kHz, 16-bit Mono PCM)
+            // Synthesize a soft, non-intrusive 0.42-second two-note notification chime (44.1 kHz, 16-bit Mono PCM)
             const int sampleRate = 44100;
-            const double durationSec = 1.10;
+            const double durationSec = 0.42;
             int totalSamples = (int)(sampleRate * durationSec);
             int dataBytes = totalSamples * 2;
 
@@ -85,62 +84,31 @@ namespace IPLeakWidget
 
                 double phase1 = 0.0;
                 double phase2 = 0.0;
-                double phase3 = 0.0;
+                int splitSample = (int)(sampleRate * 0.14);
 
                 for (int i = 0; i < totalSamples; i++)
                 {
-                    double t = (double)i / totalSamples; // 0.0 -> 1.0
+                    double noteTime = (i < splitSample)
+                        ? (double)i / sampleRate
+                        : (double)(i - splitSample) / sampleRate;
+                    double noteDur = (i < splitSample) ? 0.14 : (durationSec - 0.14);
 
-                    // Emergency Red-Alert pattern:
-                    // First 0.72s: intense rising urgent siren sweep (660 Hz -> 1480 Hz)
-                    // Next 0.28s: sharp high- urgency double pulse (1250 Hz / 920 Hz)
-                    // Final 0.10s: brief tactical gap before next wail cycle
-                    double freq;
-                    double env = 1.0;
+                    // Warm soft two-note chime: D5 (587.33 Hz) -> A5 (880.00 Hz)
+                    double freq = (i < splitSample) ? 587.33 : 880.0;
 
-                    if (t < 0.68)
-                    {
-                        double p = t / 0.68;
-                        // Smooth exponential-like sweep up + rapid vibrato modulation for urgency
-                        double vibrato = Math.Sin(2.0 * Math.PI * 18.0 * t) * 28.0;
-                        freq = 640.0 + (860.0 * Math.Pow(p, 0.82)) + vibrato;
-                        if (p < 0.04) env = p / 0.04;
-                        else if (p > 0.95) env = (1.0 - p) / 0.05;
-                    }
-                    else if (t < 0.81)
-                    {
-                        freq = 1380.0;
-                        double local = (t - 0.68) / 0.13;
-                        if (local < 0.08) env = local / 0.08;
-                        else if (local > 0.88) env = (1.0 - local) / 0.12;
-                    }
-                    else if (t < 0.94)
-                    {
-                        freq = 980.0;
-                        double local = (t - 0.81) / 0.13;
-                        if (local < 0.08) env = local / 0.08;
-                        else if (local > 0.88) env = (1.0 - local) / 0.12;
-                    }
-                    else
-                    {
-                        freq = 640.0;
-                        env = 0.0;
-                    }
+                    double attack = Math.Min(1.0, noteTime / 0.015);
+                    double decay = Math.Exp(-noteTime / (noteDur * 0.45));
+                    double tailFade = (i > totalSamples - 1200) ? ((double)(totalSamples - i) / 1200.0) : 1.0;
+                    double env = attack * decay * tailFade;
 
                     phase1 += (2.0 * Math.PI * freq) / sampleRate;
-                    phase2 += (2.0 * Math.PI * freq * 2.0) / sampleRate;
-                    phase3 += (2.0 * Math.PI * freq * 3.0) / sampleRate;
-
+                    phase2 += (2.0 * Math.PI * (freq * 1.5)) / sampleRate;
                     if (phase1 > 2.0 * Math.PI) phase1 -= 2.0 * Math.PI;
                     if (phase2 > 2.0 * Math.PI) phase2 -= 2.0 * Math.PI;
-                    if (phase3 > 2.0 * Math.PI) phase3 -= 2.0 * Math.PI;
 
-                    // Rich klaxon waveform (fundamental + odd/even harmonics) so it cuts through clearly
-                    double raw = 0.62 * Math.Sin(phase1) +
-                                 0.25 * Math.Sin(phase2) +
-                                 0.13 * Math.Sin(phase3);
-
-                    double sampleVal = raw * env * 0.85; // Strong loud amplitude without clipping
+                    // Pure gentle sine + subtle soft fifth harmonic, headphone-friendly low amplitude (0.20)
+                    double raw = 0.88 * Math.Sin(phase1) + 0.12 * Math.Sin(phase2);
+                    double sampleVal = raw * env * 0.20;
                     short pcm = (short)Math.Max(-32760, Math.Min(32760, (int)(sampleVal * 32767)));
                     bw.Write(pcm);
                 }
